@@ -26,7 +26,7 @@ def test_version_matches_pyproject():
     # Реальный guard инцидента 1.3.4: hardcoded fallback в _version.py обязан
     # совпадать с pyproject при каждом релизе.
     src = (Path(__file__).resolve().parent.parent / "src" / "pastuh_ads" / "_version.py").read_text()
-    fallbacks = re.findall(r'__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', src)
+    fallbacks = re.findall(r'__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:rc\d+)?)"', src)
     assert fallbacks, "hardcoded fallback не найден в _version.py"
     for fb in set(fallbacks):
         assert fb == _pyproject_version(), (

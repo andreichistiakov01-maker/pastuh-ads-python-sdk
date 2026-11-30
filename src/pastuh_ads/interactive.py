@@ -756,8 +756,8 @@ class InteractiveOpBlock:
                 i for i in incomplete_ids
                 if i in state.tasks and i not in done
             }
-        state.completed = access_allowed or not state.incomplete_ids
         state.access_allowed = state.access_allowed or access_allowed
+        state.completed = state.access_allowed
         self._notify_completed(state)
 
     def _complete_task(self, state: _BlockState, task: OpTask) -> None:
@@ -770,9 +770,6 @@ class InteractiveOpBlock:
             # bot_tracked_click, где settlement при тапе предшествует
             # реальному открытию — там строка живёт до expiry.
             state.destination_ids.discard(task.task_id)
-        if not state.incomplete_ids:
-            state.completed = True
-            state.access_allowed = True
         self._notify_completed(state)
 
     # ------------------------------------------------------------------
@@ -1362,7 +1359,7 @@ class InteractiveOpBlock:
             if i in server_incomplete and i not in done
         }
         state.access_allowed = state.access_allowed or bool(access_allowed)
-        state.completed = state.access_allowed or not state.incomplete_ids
+        state.completed = state.access_allowed
         if state.completed or session_status in ("expired", "failed"):
             state.sync_active = False
         self._notify_completed(state)

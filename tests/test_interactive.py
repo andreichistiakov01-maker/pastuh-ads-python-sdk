@@ -928,7 +928,7 @@ async def test_restart_without_persistence_fresh_block_no_resurrection(client: P
     ok = await block2.handle_callback(UID, CHAT, "paop:reopen:12")
     assert ok in (True, False)  # контракт — отсутствие исключения и side effects
     # Никаких edit в неизвестный message_id не улетело.
-    assert not any(c.get("message_id") is None for c in tg.edits) if tg.edits else True
+    assert all(isinstance(c, tuple) and c[1] is not None for c in tg.edits)
     await client.aclose()
 
 
