@@ -276,7 +276,7 @@ class InteractiveOpBlock:
         single_message_ux: bool = True,
         diagnostic_hook: Callable[[dict[str, Any]], None] | None = None,
         try_direct_url_answer: bool = False,
-        tokenless_cleanup_delay_seconds: float | None = 300.0,
+        tokenless_cleanup_delay_seconds: float | None = 5.0,
     ) -> None:
         self._client = client
         self._send = send_message

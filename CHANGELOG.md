@@ -1,6 +1,6 @@
 # Changelog — Pastuh Ads Partner SDK
 
-## 1.3.7rc1 — tokenless keyboard cleanup
+## 1.3.7 — tokenless keyboard cleanup
 
 **UX cleanup для tokenless bots.** Первый callback по-прежнему выполняет
 существующий server-side settlement, после чего кнопка трансформируется в
@@ -14,7 +14,7 @@
 не влияет на ledger/statistics/access window и не трогает незавершённые задания.
 
 - ``tokenless_cleanup_delay_seconds`` — настраиваемая задержка cleanup
-  (default 300s; demo может использовать короткое тестовое значение).
+  (default 5s; значение настраивается партнёром без изменения кода SDK).
 - ``cleanup_completed(telegram_user_id)`` — публичная идемпотентная операция
   немедленной очистки при следующем реальном взаимодействии пользователя.
 - Cleanup переживает restart через persisted ``completed_at`` и защищён от
