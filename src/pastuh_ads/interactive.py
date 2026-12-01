@@ -910,8 +910,9 @@ class InteractiveOpBlock:
 
         Это НЕ reopen-строки и НЕ slot-сообщения: кнопка — прямая
         t.me-ссылка (нативное открытие), живёт в том же OP-сообщении до
-        expiry. Settlement подтверждён — доступ является финансовым
-        обязательством: sync и completion строку не убирают.
+        cleanup/expiry. Settlement подтверждён — доступ является финансовым
+        обязательством: sync и сами по себе completion-строку не убирают;
+        удаление выполняет только явная tokenless cleanup после completion.
         """
         rows: list[list[dict[str, str]]] = []
         skip = skip or set()
@@ -1518,6 +1519,8 @@ class InteractiveOpBlock:
             state = self._states.pop(uid)
             if state.reconcile_task is not None and not state.reconcile_task.done():
                 state.reconcile_task.cancel()
+            if state.cleanup_task is not None and not state.cleanup_task.done():
+                state.cleanup_task.cancel()
 
     # ------------------------------------------------------------------
     # Вспомогательное
