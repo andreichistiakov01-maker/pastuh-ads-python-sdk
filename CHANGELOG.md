@@ -1,5 +1,29 @@
 # Changelog — Pastuh Ads Partner SDK
 
+## 1.3.7rc1 — tokenless keyboard cleanup
+
+**UX cleanup для tokenless bots.** Первый callback по-прежнему выполняет
+существующий server-side settlement, после чего кнопка трансформируется в
+прямую ``t.me`` URL-кнопку. Второе нажатие не отслеживается и не требуется
+для backend completion: фактический запуск стороннего бота не имитируется.
+
+После authoritative ``access_allowed=true`` SDK вызывает exactly-once
+``on_completed`` как в 1.3.6 и планирует исключительно визуальную очистку
+оставшихся tokenless destination rows. Очистка удаляет только прямые
+``t.me``-кнопки завершённого OP; она не создаёт session/settlement/API-событий,
+не влияет на ledger/statistics/access window и не трогает незавершённые задания.
+
+- ``tokenless_cleanup_delay_seconds`` — настраиваемая задержка cleanup
+  (default 300s; demo может использовать короткое тестовое значение).
+- ``cleanup_completed(telegram_user_id)`` — публичная идемпотентная операция
+  немедленной очистки при следующем реальном взаимодействии пользователя.
+- Cleanup переживает restart через persisted ``completed_at`` и защищён от
+  stale render/session: кнопки прежней или незавершённой сессии не удаляются,
+  удалённые rows не восстанавливаются.
+
+Regression: delayed cleanup, idempotency, incomplete-session guard,
+restart recovery, exactly-once settlement. Full suite: 127/127 pass.
+
 ## 1.3.6 — completion render race fix
 
 **P0 real-time completion fix (01.12 acceptance).** Фоновый piggyback

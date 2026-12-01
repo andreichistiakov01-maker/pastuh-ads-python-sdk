@@ -167,7 +167,7 @@ class _BlockState:
     # повторного появления быть не должно даже при гонке stale-ответов.
     server_done_ids: set[int] = field(default_factory=set)
     # Destination-строки: settlement подтверждён — задача показывается
-    # прямой URL-кнопкой В ТОМ ЖЕ сообщении на ИСХОДНОЙ позиции до expiry.
+    # прямой URL-кнопкой В ТОМ ЖЕ сообщении на ИСХОДНОЙ позиции до cleanup/expiry.
     # НЕ удаляется sync/completion: деньги списаны в момент тапа, а бот
     # пользователем ещё не открыт — доступ к оплаченному destination
     # гарантирован финансовым контрактом. (answerCallbackQuery url для
@@ -188,6 +188,8 @@ class _BlockState:
     last_check_mono: float = 0.0  # piggyback /check throttle (monotonic)
     sync_active: bool = False  # участвует в фоновой синхронизации
     completion_notified: bool = False  # on_completed уже вызван (exactly-once)
+    completed_at: datetime | None = None
+    cleanup_task: asyncio.Task | None = None
     last_activity_mono: float = 0.0  # последнее действие пользователя
     next_sync_mono: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -232,6 +234,9 @@ class InteractiveOpBlock:
             (default 20). 0 — piggyback-проверки выключены.
         on_error: опциональный hook ``(context, exception)`` — для метрик;
             исключения не пробрасываются пользователю API.
+        tokenless_cleanup_delay_seconds: задержка визуальной очистки
+            tokenless t.me-строк после backend completion (default 300;
+            None — отключить). Очистка не влияет на settlement/statistics.
         on_completed: опциональный callback ``(telegram_user_id,
             op_session_id)`` — sync или async. Вызывается ровно один раз
             на сессию в момент, когда все задания подтверждены и доступ
@@ -265,6 +270,7 @@ class InteractiveOpBlock:
         single_message_ux: bool = True,
         diagnostic_hook: Callable[[dict[str, Any]], None] | None = None,
         try_direct_url_answer: bool = False,
+        tokenless_cleanup_delay_seconds: float | None = 300.0,
     ) -> None:
         self._client = client
         self._send = send_message
@@ -285,6 +291,9 @@ class InteractiveOpBlock:
         # bots официально НЕ поддерживается Telegram (deep links только к
         # собственному боту/игре). False — transform-only UX (два тапа).
         self._try_direct_url_answer = bool(try_direct_url_answer)
+        self._tokenless_cleanup_delay = (
+            None if tokenless_cleanup_delay_seconds is None else max(0.05, float(tokenless_cleanup_delay_seconds))
+        )
         self._sync_task: asyncio.Task | None = None
         self._sync_batch_supported = True
         self._sync_failures = 0
@@ -349,6 +358,9 @@ class InteractiveOpBlock:
             # slot-task доживает свой TTL по ref-match guard.
             await self._retire_state(state)
             state = None
+
+        if state is not None and state.completed:
+            await self.cleanup_completed(telegram_user_id)
 
         capabilities = ["callback_cta", "interactive_op"]
         if extra_capabilities:
@@ -439,6 +451,8 @@ class InteractiveOpBlock:
             await _answer(answer, "Это устаревшая клавиатура из другого диалога.")
             return True
         self._diag("callback.received", state, data=data[:40])
+        if state.completed:
+            await self.cleanup_completed(telegram_user_id)
 
         if data == CB_CHECK:
             await self._handle_check(state, answer)
@@ -580,6 +594,7 @@ class InteractiveOpBlock:
         if url is not None:
             async with state.lock:
                 state.destination_ids.add(task.task_id)
+            self._schedule_tokenless_cleanup(state)
 
         # Experimental: прямой url-answer выключен по умолчанию — third-party
         # официально не поддерживается. Включён — одна попытка, отказ
@@ -792,7 +807,7 @@ class InteractiveOpBlock:
             # запустил бота (presence доказан сервером): доступ получен,
             # destination-строка больше не нужна и исчезает. Отличие от
             # bot_tracked_click, где settlement при тапе предшествует
-            # реальному открытию — там строка живёт до expiry.
+            # реальному открытию — там строка живёт до cleanup/expiry.
             state.destination_ids.discard(task.task_id)
         self._notify_completed(state)
 
@@ -806,9 +821,8 @@ class InteractiveOpBlock:
 
         if state.completed:
             # Completion: текст «Доступ открыт». В single-message UX
-            # destination-строки СОХРАНЯЮТСЯ — completion не уничтожает
-            # последний доступный переход: settlement списал деньги при
-            # тапе, доступ к боту гарантирован до expiry. Legacy — reopen.
+            # destination-строки СОХРАНЯЮТСЯ на минимальное окно перехода
+            # и удаляются отдельной отложенной cleanup-задачей. Legacy — reopen.
             if self._single_message_ux:
                 rows.extend(self._destination_rows(state, ordered))
             else:
@@ -1138,6 +1152,7 @@ class InteractiveOpBlock:
                     "expires_at": s.expires_at.isoformat() if s.expires_at else None,
                     "completed": s.completed,
                     "completion_notified": s.completion_notified,
+                    "completed_at": s.completed_at.isoformat() if s.completed_at else None,
                     "access_allowed": s.access_allowed,
                     "shown_marked": s.shown_marked,
                     "tasks": [_task_to_dict(t) for t in s.tasks.values()],
@@ -1170,6 +1185,7 @@ class InteractiveOpBlock:
                     # completion, случившийся в простое бота, будет
                     # доставлен один раз при resume.
                     completion_notified=bool(block.get("completion_notified", False)),
+                    completed_at=_parse_dt(block.get("completed_at")),
                     access_allowed=bool(block.get("access_allowed")),
                     shown_marked=bool(block.get("shown_marked", True)),
                 )
@@ -1199,6 +1215,8 @@ class InteractiveOpBlock:
                     continue
                 await self._sync_status(state, trigger_check=False)
                 await self._render(state)
+                if state.completed:
+                    self._schedule_tokenless_cleanup(state)
                 if self._auto_sync:
                     self._touch(state)
             except (PastuhAdsError, Exception) as exc:  # noqa: BLE001
@@ -1207,7 +1225,7 @@ class InteractiveOpBlock:
     async def aclose(self) -> None:
         """Отменить фоновые задачи (slot TTL, retry, reconcile, sync)."""
         pending = [t for s in self._states.values()
-                   for t in (s.slot_task, s.reconcile_task) if t is not None]
+                   for t in (s.slot_task, s.reconcile_task, s.cleanup_task) if t is not None]
         if self._sync_task is not None:
             pending.append(self._sync_task)
         for task in pending:
@@ -1395,9 +1413,70 @@ class InteractiveOpBlock:
         if not state.completed or state.completion_notified:
             return
         state.completion_notified = True
+        state.completed_at = state.completed_at or datetime.now(timezone.utc)
+        self._schedule_tokenless_cleanup(state)
         if self._on_completed is None:
             return
         self._spawn(state, self._run_completed(state))
+
+    def _tokenless_destination_ids(self, state: _BlockState) -> set[int]:
+        return {
+            task_id for task_id in state.destination_ids
+            if (state.tasks.get(task_id) is not None
+                and state.tasks[task_id].action_type == "bot_tracked_click")
+        }
+
+    def _schedule_tokenless_cleanup(self, state: _BlockState) -> None:
+        """Отложенная визуальная очистка tokenless destination rows.
+
+        Не влияет на settlement/statistics/access: только убирает прямые
+        t.me-кнопки уже завершённого OP. Повторные вызовы не плодят задач.
+        """
+        delay = self._tokenless_cleanup_delay
+        if delay is None or not state.completed or state.retired or not self._tokenless_destination_ids(state):
+            return
+        if state.cleanup_task is not None and not state.cleanup_task.done():
+            return
+        completed_at = state.completed_at or datetime.now(timezone.utc)
+        due = completed_at.timestamp() + delay
+        wait = max(0.0, due - time.time())
+
+        async def _cleanup() -> None:
+            try:
+                if wait:
+                    await asyncio.sleep(wait)
+                await self.cleanup_completed(state.telegram_user_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._report("tokenless_cleanup", exc)
+
+        state.cleanup_task = self._spawn(state, _cleanup())
+
+    async def cleanup_completed(self, telegram_user_id: int) -> bool:
+        """Немедленно очистить tokenless rows завершённого OP для пользователя.
+
+        Возвращает True, если визуальное состояние было изменено. Не создаёт
+        сессий, не вызывает Partner API и не затрагивает незавершённый OP.
+        Защищено от stale cleanup предыдущей сессии: действует только на
+        текущий активный state этого пользователя.
+        """
+        state = self._states.get(telegram_user_id)
+        if state is None or not state.completed or state.retired:
+            return False
+        ids = self._tokenless_destination_ids(state)
+        if not ids:
+            return False
+        async with state.lock:
+            if self._states.get(telegram_user_id) is not state or not state.completed or state.retired:
+                return False
+            ids = self._tokenless_destination_ids(state)
+            if not ids:
+                return False
+            state.destination_ids.difference_update(ids)
+            state.rev += 1
+        await self._render(state)
+        return True
 
     async def _run_completed(self, state: _BlockState) -> None:
         try:

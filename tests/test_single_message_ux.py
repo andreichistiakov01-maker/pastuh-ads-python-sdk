@@ -654,3 +654,89 @@ async def test_background_check_completion_during_render_forces_fresh_final_rend
     assert [b.get("url") for b in buttons] == ["https://t.me/paid_bot?start=pa_12"]
     await block.aclose()
     await client.aclose()
+
+
+@respx.mock
+async def test_delayed_tokenless_cleanup_is_visual_and_idempotent(client, tg):
+    """1.3.7: после completion tokenless t.me row сохраняется на короткое
+    окно перехода, затем автоматически исчезает. Это только визуальная
+    очистка: новых API/settlement/session запросов нет."""
+    click = _mock_op_and_click()
+    respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(
+        200, json=_status_payload([
+            _task(12, "bot_tracked_click", url="https://x.test/r/tok",
+                  target_url="https://t.me/paid_bot?start=pa_12",
+                  open_mode="callback", username="paid_bot", status="confirmed"),
+        ], incomplete=[], access=True)))
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=0.05)
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    state = block._states[UID]
+    await block._sync_status(state, trigger_check=True)
+    await block._render(state)
+    assert state.completed is True
+    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+
+    await asyncio.sleep(0.12)
+    buttons = tg.flat_buttons()
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
+    assert click.call_count == 1
+
+    # Повторная очистка идемпотентна и не воскрешает кнопку.
+    assert await block.cleanup_completed(UID) is False
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    await block.aclose()
+    await client.aclose()
+
+
+@respx.mock
+async def test_cleanup_completed_does_not_touch_incomplete_op(client, tg):
+    """Cleanup не очищает клавиатуру незавершённого OP и не трогает
+    tokenless destination до backend completion."""
+    _mock_op_and_click()
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=0.05)
+    # incomplete OP: access=false, session не завершена; вручную имитируем
+    # незавершённость, удаляя completion из состояния после callback.
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    state = block._states[UID]
+    state.completed = False
+    state.access_allowed = False
+    state.incomplete_ids.add(12)
+    assert await block.cleanup_completed(UID) is False
+    assert state.destination_ids
+    await block.aclose()
+    await client.aclose()
+
+
+@respx.mock
+async def test_cleanup_survives_restart_without_restoring_rows(client, tg):
+    """Restart во время cleanup: состояние восстанавливается, отложенная
+    очистка перепланируется, удалённые tokenless rows не воскресают."""
+    _mock_op_and_click()
+    status_json = _status_payload([
+        _task(12, "bot_tracked_click", url="https://x.test/r/tok",
+              target_url="https://t.me/paid_bot?start=pa_12",
+              open_mode="callback", username="paid_bot", status="confirmed"),
+    ], incomplete=[], access=True)
+    respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(200, json=status_json))
+    respx.get(f"{BASE}/op-sessions/77/status").mock(return_value=httpx.Response(200, json=status_json))
+
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=0.05)
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    state = block._states[UID]
+    await block._sync_status(state, trigger_check=True)
+    assert state.completed is True
+    snapshot = block.dump_state()
+    if state.cleanup_task is not None:
+        state.cleanup_task.cancel()
+
+    restored = make_block(client, tg, tokenless_cleanup_delay_seconds=0.05)
+    restored.restore_state(snapshot)
+    await restored.resume(UID)
+    await asyncio.sleep(0.12)
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    await restored.aclose()
+    await block.aclose()
+    await client.aclose()

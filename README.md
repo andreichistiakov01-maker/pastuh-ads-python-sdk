@@ -99,9 +99,11 @@ Callback-data бота:
 по кнопке…») и reopen-строки («🔁 Запустить бота») не создаются. Тап по
 оплачиваемой кнопке — settlement, затем кнопка трансформируется на месте
 в прямую t.me-ссылку (Telegram официально не позволяет открывать third-party
-ботов через callback url — честный двухтаповый UX). Оплаченный переход
-доступен до expiry. `single_message_ux=False` — поведение 1.3.3.
-`diagnostic_hook` — коррелированная latency-диагностика.
+ботов через callback url — честный двухтаповый UX). После backend completion
+оставшиеся tokenless t.me-строки очищаются отложенно и исключительно визуально
+(`tokenless_cleanup_delay_seconds`, default 300с; `cleanup_completed()` —
+немедленно при следующем взаимодействии). `single_message_ux=False` — поведение
+1.3.3. `diagnostic_hook` — коррелированная latency-диагностика.
 
 Готовый пример: [examples/aiogram3_interactive_op.py](examples/aiogram3_interactive_op.py).
 Без aiogram/SDK — голый aiohttp: [examples/aiohttp_interactive_op.py](examples/aiohttp_interactive_op.py).
