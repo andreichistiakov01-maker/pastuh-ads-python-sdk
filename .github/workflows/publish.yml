@@ -1,11 +1,19 @@
 name: Publish to PyPI
 
-# Только ручной запуск (workflow_dispatch) — публикация идёт через
-# PyPI Trusted Publishing (OIDC), без API-токенов и паролей.
-# Дополнительно: GitHub Environment "pypi" с required reviewers —
-# второй ручной gate перед фактической публикацией.
+# Публикация идёт через PyPI Trusted Publishing (OIDC), без API-токенов
+# и паролей. Штатный release trigger — push semver tag vX.Y.Z.
+# GitHub Environment "pypi" с required reviewers — дополнительный gate
+# перед фактической публикацией. workflow_dispatch оставлен для controlled
+# recovery/re-run, но publication всё равно проходит только через OIDC.
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -16,6 +24,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Validate release version
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+
+          with open("pyproject.toml", "rb") as fh:
+              package_version = tomllib.load(fh)["project"]["version"]
+
+          print(f"package_version={package_version}")
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+              if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+                  sys.exit(f"invalid release tag {tag!r}; expected vX.Y.Z")
+              tag_version = tag.removeprefix("v")
+              if tag_version != package_version:
+                  sys.exit(
+                      f"tag/package version mismatch: tag={tag_version} "
+                      f"pyproject={package_version}"
+                  )
+              print(f"tag_version_match={tag_version}")
+          PY
 
       - name: Build dists
         run: |
@@ -48,5 +81,8 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Publish to PyPI (OIDC trusted publisher)
+      - name: Publish to PyPI (OIDC trusted publisher + attestations)
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true
+          print-hash: true
