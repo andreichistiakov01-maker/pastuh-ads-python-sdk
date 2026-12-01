@@ -740,3 +740,58 @@ async def test_cleanup_survives_restart_without_restoring_rows(client, tg):
     await restored.aclose()
     await block.aclose()
     await client.aclose()
+
+
+@respx.mock
+async def test_cleanup_previous_op_does_not_remove_new_session_buttons(client, tg):
+    """Cleanup предыдущей completed-сессии не удаляет кнопки новой активной
+    сессии: stale cleanup действует только на текущий state пользователя."""
+    first_list = _op_list_payload([
+        _task(12, "bot_tracked_click", slot=1, url="https://x.test/r/tok",
+              target_url="https://t.me/paid_bot?start=pa_12",
+              open_mode="callback", username="paid_bot"),
+    ], session_id=77)
+    second_list = _op_list_payload([
+        _task(13, "bot_tracked_click", slot=1, url="https://x.test/r/new",
+              target_url="https://t.me/new_bot?start=pa_13",
+              open_mode="callback", username="new_bot"),
+    ], session_id=78)
+    op_list = respx.post(f"{BASE}/op-list").mock(side_effect=[
+        httpx.Response(200, json=first_list),
+        httpx.Response(200, json=second_list),
+    ])
+    respx.post(f"{BASE}/op-sessions/77/shown").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "op_session_id": 77}))
+    respx.post(f"{BASE}/op-sessions/78/shown").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "op_session_id": 78}))
+    respx.post(f"{BASE}/tasks/12/callback-click").mock(
+        return_value=httpx.Response(200, json={
+            "status": "ok", "task_id": 12, "task_status": "confirmed",
+            "verification_status": "confirmed", "charged": True,
+            "target_url": "https://t.me/paid_bot?start=pa_12"}))
+    status77 = _status_payload([
+        _task(12, "bot_tracked_click", url="https://x.test/r/tok",
+              target_url="https://t.me/paid_bot?start=pa_12",
+              open_mode="callback", username="paid_bot", status="confirmed"),
+    ], incomplete=[], access=True)
+    respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(200, json=status77))
+
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=300.0)
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    state = block._states[UID]
+    await block._sync_status(state, trigger_check=True)
+    await block._render(state)
+    assert state.completed is True
+
+    await block.open(UID, CHAT)
+    assert op_list.call_count == 2
+    new_state = block._states[UID]
+    assert new_state.op_session_id == 78
+    assert new_state is not state
+    assert any("open:13" in (b.get("callback_data") or "") for b in tg.flat_buttons(tg.sent[-1][3]))
+    # Старая клавиатура вытесненной completed-сессии очищена, а кнопка новой
+    # активной сессии присутствует в новом сообщении.
+    assert tg.edits or tg.text_edits
+    await block.aclose()
+    await client.aclose()

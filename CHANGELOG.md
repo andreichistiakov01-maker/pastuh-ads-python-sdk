@@ -22,7 +22,7 @@
   удалённые rows не восстанавливаются.
 
 Regression: delayed cleanup, idempotency, incomplete-session guard,
-restart recovery, exactly-once settlement. Full suite: 127/127 pass.
+restart recovery, exactly-once settlement. Full suite: 128/128 pass.
 
 ## 1.3.6 — completion render race fix
 
