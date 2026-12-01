@@ -795,3 +795,55 @@ async def test_cleanup_previous_op_does_not_remove_new_session_buttons(client, t
     assert tg.edits or tg.text_edits
     await block.aclose()
     await client.aclose()
+
+
+@respx.mock
+async def test_stale_render_cannot_restore_buttons_after_cleanup(client, tg):
+    """Медленный старый Telegram edit не должен завершиться после cleanup
+    и вернуть удалённые кнопки: render-вызовы сериализованы."""
+    respx.post(f"{BASE}/op-list").mock(return_value=httpx.Response(200, json=_op_list_payload([
+        _task(12, "bot_tracked_click", slot=1, url="https://x.test/r/tok",
+              target_url="https://t.me/paid_bot?start=pa_12",
+              open_mode="callback", username="paid_bot"),
+    ], session_id=77)))
+    respx.post(f"{BASE}/op-sessions/77/shown").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "op_session_id": 77}))
+
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=300.0)
+    await block.open(UID, CHAT)
+    state = block._states[UID]
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    edit_keyboards: list[list[list[dict[str, str]]]] = []
+
+    async def blocking_edit(chat_id, message_id, keyboard):
+        edit_keyboards.append(keyboard)
+        if len(edit_keyboards) == 1:
+            first_entered.set()
+            await release_first.wait()
+
+    async def blocking_edit_text(chat_id, message_id, text, keyboard):
+        await blocking_edit(chat_id, message_id, keyboard)
+
+    block._edit_markup = blocking_edit
+    block._edit_text = blocking_edit_text
+    stale = asyncio.create_task(block._render(state))
+    await asyncio.wait_for(first_entered.wait(), 1.0)
+
+    async with state.lock:
+        state.completed = True
+        state.access_allowed = True
+        state.destination_ids.add(12)
+    cleanup = asyncio.create_task(block.cleanup_completed(UID))
+    await asyncio.sleep(0.05)
+    assert not cleanup.done()  # cleanup ждёт завершения старого edit
+
+    release_first.set()
+    await asyncio.wait_for(stale, 1.0)
+    assert await asyncio.wait_for(cleanup, 1.0) is True
+    assert len(edit_keyboards) == 2
+    assert edit_keyboards[0] and edit_keyboards[0][0][0].get("callback_data") == "paop:open:12"
+    assert edit_keyboards[1] == []
+    await block.aclose()
+    await client.aclose()

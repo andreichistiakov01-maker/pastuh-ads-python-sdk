@@ -193,6 +193,12 @@ class _BlockState:
     last_activity_mono: float = 0.0  # последнее действие пользователя
     next_sync_mono: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Сериализация самих Telegram-render вызовов: rev-guard отбрасывает
+    # ещё не начавшийся stale render, но не может отменить уже вылетевший
+    # HTTP-запрос. Без этого медленный старый edit мог завершиться после
+    # cleanup/retire и вернуть удалённые кнопки. Locks не удерживаются
+    # вложенно: state.lock нужен только для короткого snapshot/mutation.
+    render_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     slot_task: asyncio.Task | None = None
     reconcile_task: asyncio.Task | None = None
 
@@ -323,10 +329,11 @@ class InteractiveOpBlock:
             state.reconcile_task.cancel()
         if state.message_id is None:
             return
-        try:
-            await self._edit_markup(state.chat_id, state.message_id, [])
-        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-            self._report("retire", exc)
+        async with state.render_lock:
+            try:
+                await self._edit_markup(state.chat_id, state.message_id, [])
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                self._report("retire", exc)
 
     async def open(
         self,
@@ -924,12 +931,13 @@ class InteractiveOpBlock:
     # ------------------------------------------------------------------
 
     async def _render(self, state: _BlockState) -> None:
-        """Перерисовать основное сообщение идемпотентно.
+        """Перестроить клавиатуру в том же сообщении с защитой от stale-render.
 
-        Бамп ревизии и сборка — под коротким локом (наносекунды), сам
-        вызов Telegram — снаружи. Перед вызовом проверяем, что ревизия
-        не устарела: конкурирующий рендер с большей rev подавляет наш —
-        последняя запись всегда отражает самое свежее состояние.
+        Мутируем ``rev`` и читаем snapshot state под state.lock; сам вызов
+        Telegram сериализован render_lock. Повторная проверка rev/retired
+        внутри render_lock гарантирует, что устаревший render либо вообще
+        не отправится, либо завершится до более свежего cleanup/retire —
+        удалённые tokenless rows не восстанавливаются конкурирующим edit.
         """
         if state.retired:
             return  # вытесненный блок: клавиатура не перестраивается никогда
@@ -940,35 +948,43 @@ class InteractiveOpBlock:
             text, keyboard = self._build(state)
             message_id = state.message_id
 
-        if message_id is None or rev != state.rev:
+        if message_id is None:
             return
 
-        self._diag("render.start", state, rev=rev)
-        try:
-            if state.completed and self._edit_text is not None:
-                await self._edit_text(state.chat_id, message_id, text, keyboard)
-            else:
-                await self._edit_markup(state.chat_id, message_id, keyboard)
-            state.render_failures = 0
-            self._diag("render.end", state, rev=rev)
-        except Exception as exc:  # noqa: BLE001 — Telegram callables
-            lowered = str(exc).lower()
-            if "not modified" in lowered:
-                # Сообщение актуально — сессия показана: доотправляем /shown.
+        resend_needed = False
+        async with state.render_lock:
+            if state.retired or state.message_id != message_id or rev != state.rev:
+                return
+            self._diag("render.start", state, rev=rev)
+            try:
+                if state.completed and self._edit_text is not None:
+                    await self._edit_text(state.chat_id, message_id, text, keyboard)
+                else:
+                    await self._edit_markup(state.chat_id, message_id, keyboard)
                 state.render_failures = 0
-                await self._ensure_shown(state)
-                return
-            if _is_gone_message_error(lowered):
-                # Основное сообщение удалено — пересоздаём один раз.
-                async with state.lock:
-                    if state.message_id != message_id:
-                        return  # параллельный рендер уже пересоздал
-                    state.message_id = None
-                await self._resend(state)
-                return
-            self._report("render", exc)
-            state.render_failures += 1
-            self._schedule_render_retry(state, _retry_after_seconds(exc))
+                self._diag("render.end", state, rev=rev)
+            except Exception as exc:  # noqa: BLE001 — Telegram callables
+                lowered = str(exc).lower()
+                if "not modified" in lowered:
+                    # Сообщение актуально — сессия показана: доотправляем /shown.
+                    state.render_failures = 0
+                    await self._ensure_shown(state)
+                    return
+                if _is_gone_message_error(lowered):
+                    # Основное сообщение удалено — пересоздаём один раз после
+                    # освобождения render_lock (_resend использует тот же lock).
+                    resend_needed = True
+                else:
+                    self._report("render", exc)
+                    state.render_failures += 1
+                    self._schedule_render_retry(state, _retry_after_seconds(exc))
+                    return
+        if resend_needed:
+            async with state.lock:
+                if state.message_id != message_id:
+                    return  # параллельный рендер уже пересоздал
+                state.message_id = None
+            await self._resend(state)
             return
         await self._ensure_shown(state)
 
@@ -979,14 +995,15 @@ class InteractiveOpBlock:
             state.rev += 1
             rev = state.rev
             text, keyboard = self._build(state)
-        if rev != state.rev:
-            return
-        try:
-            state.message_id = await self._send(state.chat_id, text, keyboard)
-            state.render_failures = 0
-        except Exception as exc:  # noqa: BLE001
-            self._report("resend", exc)
-            return
+        async with state.render_lock:
+            if state.retired or rev != state.rev:
+                return
+            try:
+                state.message_id = await self._send(state.chat_id, text, keyboard)
+                state.render_failures = 0
+            except Exception as exc:  # noqa: BLE001
+                self._report("resend", exc)
+                return
         await self._ensure_shown(state)
 
     async def _ensure_shown(self, state: _BlockState) -> None:
