@@ -1451,6 +1451,7 @@ class InteractiveOpBlock:
             except Exception as exc:  # noqa: BLE001
                 self._report("tokenless_cleanup", exc)
 
+        self._diag("cleanup.scheduled", state, delay_seconds=round(wait, 3))
         state.cleanup_task = self._spawn(state, _cleanup())
 
     async def cleanup_completed(self, telegram_user_id: int) -> bool:
@@ -1475,6 +1476,7 @@ class InteractiveOpBlock:
                 return False
             state.destination_ids.difference_update(ids)
             state.rev += 1
+        self._diag("cleanup.tokenless", state, removed=len(ids))
         await self._render(state)
         return True
 
