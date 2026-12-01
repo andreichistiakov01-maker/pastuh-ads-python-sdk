@@ -12,6 +12,6 @@ try:
     try:
         __version__ = _pkg_version("pastuh-ads")
     except PackageNotFoundError:
-        __version__ = "1.3.6rc1"  # fallback для неустановленного dev-checkout — синхронизируется тестом
+        __version__ = "1.3.6"  # fallback для неустановленного dev-checkout — синхронизируется тестом
 except ImportError:  # Python < 3.8 — не поддерживается, но не роняем import
-    __version__ = "1.3.6rc1"
+    __version__ = "1.3.6"

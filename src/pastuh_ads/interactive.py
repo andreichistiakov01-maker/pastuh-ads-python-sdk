@@ -396,7 +396,7 @@ class InteractiveOpBlock:
             # обновляем текущее (и доотправляем /shown, если ранее сорвался).
             # Событие пользователя: throttled /check подтягивает уже
             # случившееся подтверждение (подписка между событиями).
-            await self._maybe_check(state)
+            await self._maybe_check(state, render_if_changed=False)
             await self._render(state)
 
         if self._auto_sync:
@@ -689,19 +689,13 @@ class InteractiveOpBlock:
     # Sync с сервером + merge состояния
     # ------------------------------------------------------------------
 
-    async def _sync_status(self, state: _BlockState, *, trigger_check: bool) -> None:
-        if trigger_check:
-            status = await self._client.check_session(state.op_session_id)
-        else:
-            status = await self._client.get_session_status(state.op_session_id)
-        self._merge_status(state, status)
-
-    async def _maybe_check(self, state: _BlockState) -> None:
+    async def _maybe_check(self, state: _BlockState, *, render_if_changed: bool = True) -> None:
         """Throttled ``POST /check`` на наблюдаемом событии пользователя.
 
         Не чаще ``check_min_interval_seconds`` на блок, только для живой
         незавершённой сессии. Ошибки — в ``_report``: событие пользователя
-        не падает из-за фоновой проверки. Рендер — на вызывающей стороне.
+        не падает из-за фоновой проверки. Если фоновая проверка изменила
+        видимое состояние, здесь же выполняется компенсирующий render.
         """
         if self._check_min_interval <= 0 or state.completed:
             return
@@ -710,16 +704,46 @@ class InteractiveOpBlock:
             return
         state.last_check_mono = now
         try:
-            await self._sync_status(state, trigger_check=True)
+            changed = await self._sync_status(state, trigger_check=True)
         except Exception as exc:  # noqa: BLE001 — фоновая проба не
             # должна ронять пользовательское событие ни при каком сбое.
             self._report("maybe_check", exc)
+            return
+        if changed and render_if_changed:
+            # /check на paop-callback намеренно выполняется в фоне вне
+            # critical path settlement. Его результат поэтому может прийти
+            # после snapshot уже запущенного render: без компенсирующей
+            # перерисовки финальная кнопка канала визуально «зависала»,
+            # хотя backend уже выдал access_allowed=true. Рендерим только
+            # при фактическом render-significant изменении — лишних edits нет.
+            await self._render(state)
 
-    def _merge_status(self, state: _BlockState, status: SessionStatusResponse) -> None:
+    async def _sync_status(self, state: _BlockState, *, trigger_check: bool) -> bool:
+        if trigger_check:
+            status = await self._client.check_session(state.op_session_id)
+        else:
+            status = await self._client.get_session_status(state.op_session_id)
+        return self._merge_status(state, status)
+
+    def _merge_status(self, state: _BlockState, status: SessionStatusResponse) -> bool:
+        """Применить полный status-снимок. True — изменилась render-significant
+        часть состояния (incomplete/server-done/access/completion)."""
+        before = (
+            frozenset(state.incomplete_ids),
+            frozenset(state.server_done_ids),
+            state.access_allowed,
+            state.completed,
+        )
         state.expires_at = _parse_dt(status.expires_at) or state.expires_at
         state.access_allowed = status.access_allowed
         self._merge_tasks(state, status.tasks, status.access_allowed,
                           incomplete_ids={t.task_id for t in status.incomplete_tasks})
+        return before != (
+            frozenset(state.incomplete_ids),
+            frozenset(state.server_done_ids),
+            state.access_allowed,
+            state.completed,
+        )
 
     def _merge_tasks(
         self,

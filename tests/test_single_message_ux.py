@@ -21,6 +21,7 @@ import pytest
 import respx
 
 from pastuh_ads import InteractiveOpBlock, PastuhAdsClient
+from pastuh_ads import interactive as interactive_mod
 from test_interactive import (
     BASE, CHAT, UID, FakeTelegram, _mock_op_and_click, _op_list_payload,
     _status_payload, _task,
@@ -588,4 +589,68 @@ async def test_restart_preserves_destination_rows(client, tg):
     await asyncio.sleep(0.05)
     assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons()), "destination-строка должна пережить restart"
     await block2.aclose()
+    await client.aclose()
+
+
+@respx.mock
+async def test_background_check_completion_during_render_forces_fresh_final_render(client, tg):
+    """Regression 01.12: /check выполняется вне critical path. Если он
+    подтвердил последний канал во время in-flight render, SDK обязан
+    перерисовать сообщение ещё раз — иначе backend completed, а кнопка
+    канала визуально остаётся."""
+    bot_task = _task(12, "bot_tracked_click", slot=1, url="https://x.test/r/tok",
+                     target_url="https://t.me/paid_bot?start=pa_12",
+                     open_mode="callback", username="paid_bot", button="Запустить бота")
+    channel_task = _task(11, "subscription_confirmed", slot=2, url="https://t.me/chan_a", button="Открыть канал")
+    tasks = [bot_task, channel_task]
+    respx.post(f"{BASE}/op-list").mock(return_value=httpx.Response(200, json=_op_list_payload(tasks)))
+    respx.post(f"{BASE}/op-sessions/77/shown").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "op_session_id": 77}))
+    respx.post(f"{BASE}/tasks/12/callback-click").mock(
+        return_value=httpx.Response(200, json={
+            "status": "ok", "task_id": 12, "task_status": "confirmed",
+            "verification_status": "confirmed", "charged": True,
+            "target_url": "https://t.me/paid_bot?start=pa_12"}))
+
+    render_started = asyncio.Event()
+
+    def diag(ev):
+        if ev.get("event") == "render.start":
+            render_started.set()
+
+    async def delayed_check(request):
+        await asyncio.wait_for(render_started.wait(), timeout=1.0)
+        return httpx.Response(200, json=_status_payload(tasks, [], access=True))
+
+    check = respx.post(f"{BASE}/op-sessions/77/check").mock(side_effect=delayed_check)
+
+    first_markup_edit = True
+
+    async def slowed_edit_markup(chat_id, mid, kb):
+        nonlocal first_markup_edit
+        if first_markup_edit:
+            first_markup_edit = False
+            await asyncio.sleep(0.08)
+        await tg.edit_markup(chat_id, mid, kb)
+
+    block = InteractiveOpBlock(
+        client,
+        send_message=tg.send,
+        edit_markup=slowed_edit_markup,
+        delete_message=tg.delete,
+        edit_text=tg.edit_text,
+        diagnostic_hook=diag,
+        auto_sync=False,
+    )
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    await asyncio.sleep(0.2)
+
+    assert check.called
+    assert tg.text_edits, "completion, пришедший во время in-flight render, не дошёл до Telegram"
+    assert tg.text_edits[-1][2] == interactive_mod._COMPLETED_TEXT
+    # Согласованный UX: tokenless destination row сохраняется, канал исчезает.
+    buttons = tg.flat_buttons(tg.text_edits[-1][3])
+    assert [b.get("url") for b in buttons] == ["https://t.me/paid_bot?start=pa_12"]
+    await block.aclose()
     await client.aclose()

@@ -1,5 +1,24 @@
 # Changelog — Pastuh Ads Partner SDK
 
+## 1.3.6 — completion render race fix
+
+**P0 real-time completion fix (01.12 acceptance).** Фоновый piggyback
+``POST /check`` выполняется вне critical path settlement и может завершиться
+во время уже запущенного Telegram render. В 1.3.6rc1 такой результат только
+менял внутреннее состояние: backend уже выдавал ``access_allowed=true`` и
+вызывал ``on_completed``, но последняя кнопка канала могла визуально остаться
+в устаревшей клавиатуре.
+
+Финальная версия добавляет render-significant change detection после ``/check`` и
+компенсирующий render только при фактическом изменении состояния. Лишние
+Telegram edits не создаются: повторный ``/start`` по-прежнему использует
+один render вызывающего пути. Согласованный UX не изменён: одно OP-сообщение,
+подтверждённые каналы исчезают, tokenless destination rows сохраняются.
+
+Regression: точное воспроизведение гонки ``/check`` во время in-flight render;
+финальное сообщение обязано перейти в completion text, канал исчезает,
+destination row сохраняется. Full suite: 124/124 pass.
+
 ## 1.3.4 — Single-message UX: positional URL-transform, latency, no artifacts
 
 **Client P0 acceptance fix.** Оба класса «артефактов» устранены: отдельные
