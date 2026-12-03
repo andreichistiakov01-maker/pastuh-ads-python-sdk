@@ -404,7 +404,9 @@ async def test_idle_poll_until_expiry_completion_after_inactivity(client, tg):
 
     sync = respx.post(f"{BASE}/op-sessions/sync").mock(side_effect=sync_handler)
 
-    block = make_block(client, tg)
+    # 1.3.8: активная OP не затухает в idle-poll — интервал плоский.
+    # Ускоренный active interval соответствует ускоренному времени теста.
+    block = make_block(client, tg, sync_active_interval_seconds=0.1)
     await block.open(UID, CHAT)
     # Ждём выхода за пределы быстрых фаз (0.6/1.2/1.8с в ускорении) —
     # sync-запросы НЕ прекращаются, а переходят в idle-режим.
@@ -431,7 +433,7 @@ async def test_idle_giveup_bounds_lifetime(client, tg):
     sync = respx.post(f"{BASE}/op-sessions/sync").mock(
         return_value=httpx.Response(200, json=_sync_body(_snap(77, [11, 12], []))))
 
-    block = make_block(client, tg)
+    block = make_block(client, tg, sync_active_interval_seconds=0.05)
     await block.open(UID, CHAT)
     await asyncio.sleep(3.4)  # giveup = 3.0 в ускорении
     assert not block._states[UID].sync_active

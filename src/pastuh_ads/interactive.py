@@ -273,6 +273,7 @@ class InteractiveOpBlock:
         on_completed: Callable[[int, int], Any] | None = None,
         auto_sync: bool = True,
         sync_min_interval_seconds: float = 2.0,
+        sync_active_interval_seconds: float = 2.0,
         single_message_ux: bool = True,
         diagnostic_hook: Callable[[dict[str, Any]], None] | None = None,
         try_direct_url_answer: bool = False,
@@ -291,6 +292,11 @@ class InteractiveOpBlock:
         self._on_completed = on_completed
         self._auto_sync = bool(auto_sync)
         self._sync_min_interval = float(sync_min_interval_seconds)
+        # 1.3.8: плоский интервал опроса для АКТИВНЫХ (незавершённых и
+        # неистёкших) OP — пользователь, выполняющий задания в других
+        # ботах/каналах, больше не считается idle. Стоимость плоская:
+        # один батч-запрос на ≤50 сессий блока, независимо от их числа.
+        self._sync_active_interval = max(0.5, float(sync_active_interval_seconds))
         self._single_message_ux = bool(single_message_ux)
         self._diagnostic_hook = diagnostic_hook
         # Experimental: answerCallbackQuery(url) для third-party advertiser
@@ -1271,53 +1277,80 @@ class InteractiveOpBlock:
     def _ensure_sync_loop(self) -> None:
         if self._sync_task is not None and not self._sync_task.done():
             return
+        if self._sync_task is not None and self._sync_task.done():
+            # 1.3.8: предыдущий цикл завершился — фиксируем причину для
+            # диагностики (исключение извлекается, а не теряется silently).
+            try:
+                exc = self._sync_task.exception() if not self._sync_task.cancelled() else None
+            except Exception:  # noqa: BLE001
+                exc = None
+            if exc is not None:
+                self._report("sync_loop_died", exc)
+            self._sync_task = None
         try:
             self._sync_task = asyncio.ensure_future(self._sync_loop())
         except RuntimeError:
             self._sync_task = None  # нет запущенного event loop
 
-    @staticmethod
-    def _sync_interval(state: _BlockState, now: float) -> float | None:
-        """Интервал синхронизации по давности последнего действия.
+    def _sync_interval(self, state: _BlockState, now: float) -> float | None:
+        """Интервал синхронизации активной OP.
 
-        Фазы: 2с → 5с → 15с, далее редкий idle-poll (120с) до expiry
-        сессии. None — только после аварийного giveup (2ч без событий)
-        либо когда цикл должен остановиться по completed/expired.
+        1.3.8: пока OP активна (не completed/expired), пользователь НЕ
+        считается idle только потому, что выполняет задания в других
+        ботах/каналах: плоский ``sync_active_interval_seconds`` (2с по
+        умолчанию) вместо затухания 15с→120с. Целевой UX — backend
+        confirm → клавиатура за ≤3с (p95). Нагрузка плоская: один батч
+        на ≤50 сессий блока. None — аварийный giveup (2ч без событий,
+        защита от битого expires_at).
         """
         idle = now - state.last_activity_mono
-        for limit, interval in _SYNC_PHASES:
-            if idle < limit:
-                return interval
         if idle < _SYNC_IDLE_GIVEUP:
-            return _SYNC_IDLE_INTERVAL
+            base = self._sync_active_interval
+            for limit, interval in _SYNC_PHASES:
+                if idle < limit:
+                    base = min(base, interval)
+                    break
+            return base
         return None
 
     async def _sync_loop(self) -> None:
+        # 1.3.8 supervised loop: тело итерации полностью изолировано —
+        # ЛЮБОЕ неожиданное исключение (state parsing, concurrent refresh,
+        # баг merge) логируется и не убивает цикл. Единственный выход:
+        # нет активных сессий (спроектированная остановка) либо отмена
+        # при shutdown. Cancellation НЕ перезапускается.
         try:
             while True:
-                now = time.monotonic()
-                if now < self._sync_pause_until:
-                    await asyncio.sleep(self._sync_pause_until - now)
-                    continue
-                active: list[_BlockState] = []
-                for state in list(self._states.values()):
-                    if not state.sync_active:
+                try:
+                    now = time.monotonic()
+                    if now < self._sync_pause_until:
+                        await asyncio.sleep(self._sync_pause_until - now)
                         continue
-                    if state.completed or self._expired(state) or self._sync_interval(state, now) is None:
-                        state.sync_active = False
+                    active: list[_BlockState] = []
+                    for state in list(self._states.values()):
+                        if not state.sync_active:
+                            continue
+                        if state.completed or self._expired(state) or self._sync_interval(state, now) is None:
+                            state.sync_active = False
+                            continue
+                        active.append(state)
+                    if not active:
+                        logger.debug("InteractiveOpBlock sync loop: no active sessions, stopping")
+                        return
+                    due = sorted((s for s in active if s.next_sync_mono <= now),
+                                 key=lambda s: s.next_sync_mono)
+                    if not due:
+                        wake = min(s.next_sync_mono for s in active)
+                        await asyncio.sleep(max(0.05, wake - now))
                         continue
-                    active.append(state)
-                if not active:
-                    return
-                due = sorted((s for s in active if s.next_sync_mono <= now),
-                             key=lambda s: s.next_sync_mono)
-                if not due:
-                    wake = min(s.next_sync_mono for s in active)
-                    await asyncio.sleep(max(0.05, wake - now))
-                    continue
-                await self._sync_due(due)
-                gap = max(_SYNC_MIN_INTERVAL_FLOOR, self._sync_min_interval)
-                await asyncio.sleep(gap if len(due) <= _SYNC_BATCH else _SYNC_MIN_INTERVAL_FLOOR)
+                    await self._sync_due(due)
+                    gap = max(_SYNC_MIN_INTERVAL_FLOOR, self._sync_min_interval)
+                    await asyncio.sleep(gap if len(due) <= _SYNC_BATCH else _SYNC_MIN_INTERVAL_FLOOR)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — цикл не должен умирать никогда
+                    self._report("sync_loop_iteration", exc)
+                    await asyncio.sleep(2.0)
         except asyncio.CancelledError:
             return
 
