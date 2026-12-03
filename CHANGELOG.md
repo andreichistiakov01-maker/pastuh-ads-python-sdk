@@ -1,5 +1,30 @@
 # Changelog — Pastuh Ads Partner SDK
 
+## 1.3.8 — reliable supervised sync, active-OP cadence
+
+**Инцидент (production demo QA):** фоновый sync-loop умирал silently —
+необработанное исключение asyncio task никогда не логировалось (object ref
+жив, «never retrieved» не срабатывал), backend completion не доходил до
+клавиатуры. Партнёры были вынуждены писать собственные watchdog.
+
+* **Supervised sync loop**: тело итерации полностью изолировано — любое
+  неожиданное исключение логируется (logger + ``on_error``) и не убивает
+  цикл; причина смерти предыдущего цикла извлекается и логируется при
+  respawn. Cancellation при shutdown никогда не перезапускается.
+* **Активная OP больше не idle**: пользователь, выполняющий задания в
+  других ботах/каналах, не считается неактивным. Плоский
+  ``sync_active_interval_seconds`` (default 2.0, новый необязательный
+  параметр конструктора) вместо затухания 15с→120с. Целевой UX —
+  backend confirm → обновление клавиатуры за ≤3с (p95). Нагрузка плоская:
+  один батч-запрос на ≤50 сессий блока.
+* **Fault-injection regression tests**: выживание исключения итерации,
+  восстановление после потери сети, отсутствие decay на минутах 15/20/29,
+  completion exactly-once, дедупликация циклов, resume после рестарта,
+  expiry без completion не открывает доступ. Suite: 136/136 pass.
+* **Backward compatible**: drop-in replacement для 1.3.7 — публичные
+  методы, callbacks, настройки и API-контракты неизменны; обязательных
+  изменений интеграционного кода нет.
+
 ## 1.3.7 — tokenless keyboard cleanup
 
 **UX cleanup для tokenless bots.** Первый callback по-прежнему выполняет
