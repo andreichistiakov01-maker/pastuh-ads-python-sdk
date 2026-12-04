@@ -103,9 +103,9 @@ async def send_op_block(message: Message, telegram_user_id: int) -> None:
             # пользователь получит fallback-кнопку premium_verification.
             user_observation=user_observation_from_user(message.from_user),
         )
-    except PastuhAdsError as exc:
-        # Ключ/источник/плейсмент не настроены — не ломаем бота.
-        await message.answer(f"Сервис временно недоступен ({exc.error_code or exc.status_code})")
+    except PastuhAdsError:
+        # Техническая ошибка интеграции не показывается конечному пользователю.
+        # Она должна попадать только в логи партнёра и кабинетные уведомления.
         return
 
     _user_sessions[telegram_user_id] = op_list.op_session_id
@@ -181,8 +181,8 @@ async def on_check(callback: CallbackQuery) -> None:
 
     try:
         status = await ads.check_session(session_id)
-    except PastuhAdsError as exc:
-        await callback.answer(f"Ошибка проверки ({exc.error_code or exc.status_code})", show_alert=True)
+    except PastuhAdsError:
+        await callback.answer("Проверка временно недоступна — попробуйте позже.")
         return
 
     if status.access_allowed:

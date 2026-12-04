@@ -421,6 +421,8 @@ async def test_api_failure_button_stays_no_completion(client, tg):
     assert any("open:12" in (b.get("callback_data") or "") for b in tg.flat_buttons())
     # Ни один answer не содержит url — destination не открыт без settlement.
     assert not any(c.get("url") for c in answer.calls)
+    # Внутреннее сообщение API не показывается конечному пользователю.
+    assert not any("boom" in (c.get("text") or "") for c in answer.calls)
     await block.aclose()
     await client.aclose()
 

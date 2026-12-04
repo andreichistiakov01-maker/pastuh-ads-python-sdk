@@ -563,7 +563,7 @@ class InteractiveOpBlock:
             # невалидная задача) — задание не завершаем, клавиатуру
             # пересобираем из актуального статуса.
             self._report("open.api", exc)
-            await _answer(answer, f"Переход не засчитан: {exc.message}")
+            await _answer(answer, "Переход не засчитан — попробуйте ещё раз.")
             with contextlib.suppress(PastuhAdsError):
                 await self._sync_status(state, trigger_check=False)
             await self._render(state)
