@@ -1,5 +1,26 @@
 # Changelog — Pastuh Ads Partner SDK
 
+## 1.3.10 — tokenless completion-window race fix
+
+**P0 client fix.** Tokenless ``bot_tracked_click`` сохраняет двухтаповый
+контракт: первый callback выполняет server-side settlement, кнопка
+трансформируется в прямую ``t.me`` ссылку, а визуальная cleanup-задержка
+отсчитывается только от первого успешного completion-render, на котором
+эта кнопка реально видна. Duplicate/stale ``paop`` callbacks, sync и
+completion render больше не удаляют её до истечения окна.
+
+- ``destination_rendered_at`` персистится в ``dump_state``/``restore_state`` —
+  restart во время cleanup не обнуляет доказанное окно и не воскрешает
+  уже удалённые rows.
+- Несколько tokenless rows очищаются независимо по мере истечения их
+  собственного успешно отрендеренного окна; недоказанно показанная row
+  не удаляется преждевременно.
+- Финансовый контракт не изменён: второй тап по прямому Telegram URL
+  сервером не наблюдается и не создаёт событий/начислений.
+
+Regression: duplicate callback after completion, slow completion render,
+restart cleanup, stale render serialization, full suite 139/139 pass.
+
 ## 1.3.8 — reliable supervised sync, active-OP cadence
 
 **Инцидент (production demo QA):** фоновый sync-loop умирал silently —

@@ -659,6 +659,90 @@ async def test_background_check_completion_during_render_forces_fresh_final_rend
 
 
 @respx.mock
+async def test_repeat_callback_after_completion_does_not_cleanup_before_delay(client, tg):
+    """P0: duplicate/stale paop-callback после completion — не основание
+    для немедленной очистки. Прямая t.me-кнопка обязана пережить минимальное
+    окно перехода; второй тап по ней сервером не наблюдается."""
+    click = _mock_op_and_click()
+    respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(
+        200, json=_status_payload([
+            _task(12, "bot_tracked_click", url="https://x.test/r/tok",
+                  target_url="https://t.me/paid_bot?start=pa_12",
+                  open_mode="callback", username="paid_bot", status="confirmed"),
+        ], incomplete=[], access=True)))
+
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=0.20)
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    state = block._states[UID]
+    await block._sync_status(state, trigger_check=True)
+    await block._render(state)
+    assert state.completed is True
+    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+
+    # Пользователь/ Telegram может повторить старый callback до применения edit.
+    # Это не должно мгновенно стереть только что созданную URL-кнопку.
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    await asyncio.sleep(0.03)
+
+    assert click.call_count == 1
+    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    await block.aclose()
+    await client.aclose()
+
+
+@respx.mock
+async def test_cleanup_window_starts_after_successful_completion_render(client, tg):
+    """P0: пятисекундное окно отсчитывается от УСПЕШНОГО render, на котором
+    destination реально показан в completion state, а не от момента обнаружения
+    access_allowed. Медленный Telegram edit не должен съедать всё окно."""
+    _mock_op_and_click()
+    respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(
+        200, json=_status_payload([
+            _task(12, "bot_tracked_click", url="https://x.test/r/tok",
+                  target_url="https://t.me/paid_bot?start=pa_12",
+                  open_mode="callback", username="paid_bot", status="confirmed"),
+        ], incomplete=[], access=True)))
+
+    block = make_block(
+        client, tg,
+        tokenless_cleanup_delay_seconds=0.05,
+        auto_sync=False,
+        check_min_interval_seconds=0,
+    )
+    await block.open(UID, CHAT)
+    await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
+    state = block._states[UID]
+
+    render_started = asyncio.Event()
+    release_render = asyncio.Event()
+
+    async def blocked_edit_text(chat_id, mid, text, kb):
+        render_started.set()
+        await release_render.wait()
+        await tg.edit_text(chat_id, mid, text, kb)
+
+    block._edit_text = blocked_edit_text
+    await block._sync_status(state, trigger_check=True)
+    assert state.completed is True
+
+    render = asyncio.create_task(block._render(state))
+    await asyncio.wait_for(render_started.wait(), 1.0)
+    # Completion уже известен дольше cleanup delay, но successful render ещё
+    # не завершён — ранняя очистка недопустима даже как in-flight операция.
+    await asyncio.sleep(0.08)
+    release_render.set()
+    await asyncio.wait_for(render, 1.0)
+    await asyncio.sleep(0.01)
+
+    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons()), (
+        "cleanup не должен начинаться до успешного completion render"
+    )
+    await block.aclose()
+    await client.aclose()
+
+
+@respx.mock
 async def test_delayed_tokenless_cleanup_is_visual_and_idempotent(client, tg):
     """1.3.7: после completion tokenless t.me row сохраняется на короткое
     окно перехода, затем автоматически исчезает. Это только визуальная
@@ -687,6 +771,45 @@ async def test_delayed_tokenless_cleanup_is_visual_and_idempotent(client, tg):
     # Повторная очистка идемпотентна и не воскрешает кнопку.
     assert await block.cleanup_completed(UID) is False
     assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    await block.aclose()
+    await client.aclose()
+
+
+@respx.mock
+async def test_multiple_tokenless_rows_cleanup_independently_by_rendered_window(client, tg):
+    """Несколько tokenless rows очищаются независимо: истекшее окно одной
+    destination не удаляет другую, чьё успешно показанное окно ещё идёт."""
+    respx.post(f"{BASE}/op-list").mock(return_value=httpx.Response(200, json=_op_list_payload([
+        _task(12, "bot_tracked_click", slot=1, url="https://x.test/r/tok12",
+              target_url="https://t.me/paid_bot?start=pa_12",
+              open_mode="callback", username="paid_bot"),
+        _task(13, "bot_tracked_click", slot=2, url="https://x.test/r/tok13",
+              target_url="https://t.me/second_bot?start=pa_13",
+              open_mode="callback", username="second_bot"),
+    ], session_id=77)))
+    respx.post(f"{BASE}/op-sessions/77/shown").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "op_session_id": 77}))
+
+    block = make_block(client, tg, tokenless_cleanup_delay_seconds=10.0)
+    await block.open(UID, CHAT)
+    state = block._states[UID]
+    state.completed = True
+    state.access_allowed = True
+    state.destination_ids.update({12, 13})
+    await block._render(state)
+    assert state.destination_rendered_at.keys() == {12, 13}
+
+    now = time.time()
+    state.destination_rendered_at[12] = now - 11.0
+    state.destination_rendered_at[13] = now
+    assert await block.cleanup_completed(UID) is True
+    buttons = tg.flat_buttons()
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
+    assert any(b.get("url") == "https://t.me/second_bot?start=pa_13" for b in buttons)
+
+    state.destination_rendered_at[13] = time.time() - 11.0
+    assert await block.cleanup_completed(UID) is True
+    assert not any(b.get("url") == "https://t.me/second_bot?start=pa_13" for b in tg.flat_buttons())
     await block.aclose()
     await client.aclose()
 
@@ -837,6 +960,7 @@ async def test_stale_render_cannot_restore_buttons_after_cleanup(client, tg):
         state.completed = True
         state.access_allowed = True
         state.destination_ids.add(12)
+        state.destination_rendered_at[12] = time.time() - 301.0
     cleanup = asyncio.create_task(block.cleanup_completed(UID))
     await asyncio.sleep(0.05)
     assert not cleanup.done()  # cleanup ждёт завершения старого edit

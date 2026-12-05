@@ -174,6 +174,12 @@ class _BlockState:
     # third-party ботов официально не поддерживается Telegram — прямое
     # открытие невозможно, два нажатия зафиксированы честно.)
     destination_ids: set[int] = field(default_factory=set)
+    # Первый успешный completion-render, на котором tokenless destination
+    # реально был виден пользователю: task_id -> unix time. Именно от этой
+    # отметки отсчитывается визуальная cleanup-задержка; completion detection
+    # сам по себе окно не запускает.
+    destination_rendered_at: dict[int, float] = field(default_factory=dict)
+    cleanup_due_mono: float = 0.0
     # Concurrent-tap guard: settlement задачи уже в полёте — второй
     # одновременный тап не порождает дублирующий запрос (серверная
     # идемпотентность charged=false остаётся последней линией).
@@ -410,11 +416,13 @@ class InteractiveOpBlock:
 
         if state.message_id is None:
             text, keyboard = self._build(state)
+            rendered_destination_ids = self._renderable_tokenless_destination_ids(state) if state.completed else set()
             try:
                 state.message_id = await self._send(state.chat_id, text, keyboard)
             except Exception as exc:  # noqa: BLE001 — Telegram callables
                 self._report("open.send", exc)
                 raise
+            await self._mark_tokenless_render_success(state, rendered_destination_ids)
             await self._ensure_shown(state)
         else:
             # Повторный /start той же сессии: не плодим сообщения —
@@ -954,6 +962,8 @@ class InteractiveOpBlock:
             rev = state.rev
             text, keyboard = self._build(state)
             message_id = state.message_id
+            completed_snapshot = state.completed
+            rendered_destination_ids = self._renderable_tokenless_destination_ids(state) if completed_snapshot else set()
 
         if message_id is None:
             return
@@ -970,11 +980,13 @@ class InteractiveOpBlock:
                     await self._edit_markup(state.chat_id, message_id, keyboard)
                 state.render_failures = 0
                 self._diag("render.end", state, rev=rev)
+                await self._mark_tokenless_render_success(state, rendered_destination_ids)
             except Exception as exc:  # noqa: BLE001 — Telegram callables
                 lowered = str(exc).lower()
                 if "not modified" in lowered:
                     # Сообщение актуально — сессия показана: доотправляем /shown.
                     state.render_failures = 0
+                    await self._mark_tokenless_render_success(state, rendered_destination_ids)
                     await self._ensure_shown(state)
                     return
                 if _is_gone_message_error(lowered):
@@ -1002,12 +1014,15 @@ class InteractiveOpBlock:
             state.rev += 1
             rev = state.rev
             text, keyboard = self._build(state)
+            completed_snapshot = state.completed
+            rendered_destination_ids = self._renderable_tokenless_destination_ids(state) if completed_snapshot else set()
         async with state.render_lock:
             if state.retired or rev != state.rev:
                 return
             try:
                 state.message_id = await self._send(state.chat_id, text, keyboard)
                 state.render_failures = 0
+                await self._mark_tokenless_render_success(state, rendered_destination_ids)
             except Exception as exc:  # noqa: BLE001
                 self._report("resend", exc)
                 return
@@ -1184,6 +1199,10 @@ class InteractiveOpBlock:
                     "paid_done_ids": sorted(s.paid_done_ids),
                     "server_done_ids": sorted(s.server_done_ids),
                     "destination_ids": sorted(s.destination_ids),
+                    "destination_rendered_at": {
+                        str(task_id): rendered_at
+                        for task_id, rendered_at in s.destination_rendered_at.items()
+                    },
                 }
                 for s in self._states.values()
             ],
@@ -1204,6 +1223,10 @@ class InteractiveOpBlock:
                     paid_done_ids={int(i) for i in block.get("paid_done_ids") or []},
                     server_done_ids={int(i) for i in block.get("server_done_ids") or []},
                     destination_ids={int(i) for i in block.get("destination_ids") or []},
+                    destination_rendered_at={
+                        int(task_id): float(rendered_at)
+                        for task_id, rendered_at in (block.get("destination_rendered_at") or {}).items()
+                    },
                     completed=bool(block.get("completed")),
                     # Дампы без флага (первые версии 1.3.2): False —
                     # completion, случившийся в простое бота, будет
@@ -1477,20 +1500,72 @@ class InteractiveOpBlock:
                 and state.tasks[task_id].action_type == "bot_tracked_click")
         }
 
+    def _renderable_tokenless_destination_ids(self, state: _BlockState) -> set[int]:
+        return {
+            task_id for task_id in self._tokenless_destination_ids(state)
+            if state.destination_url(state.tasks[task_id]) is not None
+        }
+
+    async def _mark_tokenless_render_success(
+        self,
+        state: _BlockState,
+        rendered_ids: set[int],
+    ) -> None:
+        """Зафиксировать первый успешный completion-render видимых tokenless rows."""
+        if not rendered_ids:
+            return
+        now = time.time()
+        marked = False
+        async with state.lock:
+            if self._states.get(state.telegram_user_id) is not state or not state.completed or state.retired:
+                return
+            visible_now = self._renderable_tokenless_destination_ids(state)
+            for task_id in rendered_ids & visible_now:
+                if task_id not in state.destination_rendered_at:
+                    state.destination_rendered_at[task_id] = now
+                    marked = True
+        if marked:
+            self._schedule_tokenless_cleanup(state)
+
+    def _due_tokenless_destination_ids(self, state: _BlockState, now: float | None = None) -> set[int]:
+        delay = self._tokenless_cleanup_delay
+        if delay is None or not state.completed:
+            return set()
+        at = time.time() if now is None else now
+        return {
+            task_id for task_id in self._renderable_tokenless_destination_ids(state)
+            if (rendered_at := state.destination_rendered_at.get(task_id)) is not None
+            and rendered_at + delay <= at
+        }
+
     def _schedule_tokenless_cleanup(self, state: _BlockState) -> None:
         """Отложенная визуальная очистка tokenless destination rows.
 
         Не влияет на settlement/statistics/access: только убирает прямые
-        t.me-кнопки уже завершённого OP. Повторные вызовы не плодят задач.
+        t.me-кнопки уже завершённого OP. Окно начинается не раньше первого
+        успешного completion-render, на котором row была реально показана.
         """
         delay = self._tokenless_cleanup_delay
         if delay is None or not state.completed or state.retired or not self._tokenless_destination_ids(state):
             return
-        if state.cleanup_task is not None and not state.cleanup_task.done():
-            return
-        completed_at = state.completed_at or datetime.now(timezone.utc)
-        due = completed_at.timestamp() + delay
-        wait = max(0.0, due - time.time())
+
+        now = time.time()
+        waits = []
+        for task_id in self._renderable_tokenless_destination_ids(state):
+            rendered_at = state.destination_rendered_at.get(task_id)
+            if rendered_at is not None:
+                waits.append(max(0.0, rendered_at + delay - now))
+        if not waits:
+            return  # successful render ещё не доказан — scheduler запустит render-success hook
+
+        wait = min(waits)
+        due_mono = time.monotonic() + wait
+        existing = state.cleanup_task
+        if existing is not None and not existing.done():
+            if state.cleanup_due_mono <= due_mono + 0.02:
+                return
+            existing.cancel()
+        state.cleanup_due_mono = due_mono
 
         async def _cleanup() -> None:
             try:
@@ -1506,29 +1581,37 @@ class InteractiveOpBlock:
         state.cleanup_task = self._spawn(state, _cleanup())
 
     async def cleanup_completed(self, telegram_user_id: int) -> bool:
-        """Немедленно очистить tokenless rows завершённого OP для пользователя.
+        """Очистить tokenless rows завершённого OP, чьё окно перехода истекло.
 
         Возвращает True, если визуальное состояние было изменено. Не создаёт
         сессий, не вызывает Partner API и не затрагивает незавершённый OP.
+        До истечения окна после успешного render операция идемпотентно no-op:
+        callback/sync/повторное взаимодействие не удаляют кнопку раньше времени.
         Защищено от stale cleanup предыдущей сессии: действует только на
         текущий активный state этого пользователя.
         """
         state = self._states.get(telegram_user_id)
         if state is None or not state.completed or state.retired:
             return False
-        ids = self._tokenless_destination_ids(state)
-        if not ids:
-            return False
         async with state.lock:
             if self._states.get(telegram_user_id) is not state or not state.completed or state.retired:
                 return False
-            ids = self._tokenless_destination_ids(state)
+            ids = self._due_tokenless_destination_ids(state)
             if not ids:
-                return False
-            state.destination_ids.difference_update(ids)
-            state.rev += 1
+                schedule_needed = bool(self._renderable_tokenless_destination_ids(state))
+            else:
+                schedule_needed = True
+                state.destination_ids.difference_update(ids)
+                for task_id in ids:
+                    state.destination_rendered_at.pop(task_id, None)
+                state.rev += 1
+        if not ids:
+            if schedule_needed:
+                self._schedule_tokenless_cleanup(state)
+            return False
         self._diag("cleanup.tokenless", state, removed=len(ids))
         await self._render(state)
+        self._schedule_tokenless_cleanup(state)
         return True
 
     async def _run_completed(self, state: _BlockState) -> None:

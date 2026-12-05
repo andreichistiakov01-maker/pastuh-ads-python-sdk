@@ -101,8 +101,9 @@ Callback-data бота:
 в прямую t.me-ссылку (Telegram официально не позволяет открывать third-party
 ботов через callback url — честный двухтаповый UX). После backend completion
 оставшиеся tokenless t.me-строки очищаются отложенно и исключительно визуально
-(`tokenless_cleanup_delay_seconds`, default 5с; `cleanup_completed()` —
-немедленно при следующем взаимодействии). `single_message_ux=False` — поведение
+(`tokenless_cleanup_delay_seconds`, default 5с, отсчёт от первого
+успешного completion-render с видимой кнопкой; повторные callback/sync
+не удаляют её раньше времени). `single_message_ux=False` — поведение
 1.3.3. `diagnostic_hook` — коррелированная latency-диагностика.
 
 Готовый пример: [examples/aiogram3_interactive_op.py](examples/aiogram3_interactive_op.py).
