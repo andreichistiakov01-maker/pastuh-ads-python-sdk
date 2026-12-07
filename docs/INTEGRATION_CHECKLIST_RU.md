@@ -1,9 +1,9 @@
-# Integration Checklist — Partner SDK 1.2.0
+# Integration Checklist — Partner SDK 1.3.x
 
 ## Установка
 
-- [ ] `pip install pastuh-ads==1.2.1` (whl из handoff-архива или sdist).
-- [ ] `python -c "import pastuh_ads; print(pastuh_ads.__version__)"` → `1.2.1`.
+- [ ] `pip install pastuh-ads==1.3.10` (PyPI).
+- [ ] `python -c "import pastuh_ads; print(pastuh_ads.__version__)"` → `1.3.10`.
 
 ## Базовая интеграция
 
