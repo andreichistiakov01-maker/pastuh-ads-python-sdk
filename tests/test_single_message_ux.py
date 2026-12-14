@@ -118,7 +118,7 @@ async def test_answer_no_url_by_default_third_party_unsupported(client, tg):
     url_calls = [c for c in answer.calls if c.get("url")]
     assert not url_calls, "url-answer для third-party не используется (официально запрещён)"
     # пользователь получает понятный toast о двухтаповом сценарии
-    assert any("ещё раз" in (c.get("text") or "") for c in answer.calls)
+    assert any("Перейти в бота" in (c.get("text") or "") for c in answer.calls)
     await block.aclose()
     await client.aclose()
 
@@ -138,7 +138,7 @@ async def test_experimental_url_answer_flag_attempts_once(client, tg):
     # отказ пережит: destination-строка на месте, toast выдан
     buttons = tg.flat_buttons()
     assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
-    assert any("ещё раз" in (c.get("text") or "") for c in answer.calls)
+    assert any("Перейти в бота" in (c.get("text") or "") for c in answer.calls)
     await block.aclose()
     await client.aclose()
 

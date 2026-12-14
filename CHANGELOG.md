@@ -1,5 +1,30 @@
 # Changelog — Pastuh Ads Partner SDK
 
+## 1.3.11 — B06-008.5 RC2: presentation-anchored transition window
+
+**B06-008.5 fix.** Физический UAT показал: окно destination-кнопки
+отсчитывалось от ``clicked_at`` — медленный callback/message-edit мог
+съесть его целиком, и toast с инструкцией уходил до появления кнопки.
+
+- **Presentation-anchored окно**: первая Telegram-подтверждённая отрисовка
+  destination-строки (``edit_message_reply_markup`` ack) фиксирует
+  ``destination_rendered_at`` и отправляет на backend ack
+  ``POST /tasks/{id}/destination-presented`` — backend продлевает
+  ``access_grant_at`` до ``presented_at + op_access_grant_delay_seconds``.
+  Ack идемпотентен (first-write-wins), время серверное, bounded retry
+  (сеть/5xx; 4xx терминально). На backend без endpoint — прежний
+  deadline ``clicked_at + delay`` (обратная совместимость с 1.3.10).
+- **Двухэтапный UX без гонки**: сначала подтверждённый render
+  destination-кнопки, потом toast — пользователь не получает инструкцию
+  нажать кнопку, которой ещё нет на экране. При неподтверждённом render
+  toast не утверждает, что кнопка уже доступна.
+- **Явная подпись destination**: кнопка второго этапа —
+  «Перейти в бота ↗», toast — «Нажмите «Перейти в бота», чтобы
+  открыть бота.»
+- Ack — доказательство успешного Telegram render сообщения, НЕ
+  открытия destination и не /start в чужом боте (без токена это
+  недоказуемо — см. контракт).
+
 ## 1.3.11 — B06-008: access window + clean completed keyboard (RC)
 
 **B06-008 follow-up.** Backend f4478fc вводит реальное окно доступа после

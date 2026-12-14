@@ -402,6 +402,27 @@ class PastuhAdsClient:
             raw=data,
         )
 
+    async def report_destination_presented(
+        self, task_id: int, telegram_user_id: int | str
+    ) -> None:
+        """POST /tasks/{id}/destination-presented — ack показа destination.
+
+        B06-008.5: SDK сообщает, что нативная URL-кнопка «Перейти в бота»
+        реально отрисована (Telegram edit ack) — сервер продлевает
+        access-окно до presented_at + delay, поэтому медленный
+        callback/edit не съедает гарантированное окно перехода.
+        Идемпотентно, first-write-wins, время серверное. На бэкендах без
+        endpoint (404) — обычный PastuhAdsError (безопасный no-op:
+        deadline остаётся clicked_at + delay). НЕ является доказательством
+        открытия destination или /start пользователем.
+        """
+        await self._request(
+            "POST",
+            f"/tasks/{int(task_id)}/destination-presented",
+            json={"telegram_user_id": int(telegram_user_id)},
+            idempotent=True,
+        )
+
     # ------------------------------------------------------------------
     # POST /bot-start/confirm — подтверждение /start по deep-link payload
     # ------------------------------------------------------------------

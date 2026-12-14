@@ -278,6 +278,9 @@ def _mock_op_and_click(charged: bool = True):
     ])))
     respx.post(f"{BASE}/op-sessions/77/shown").mock(
         return_value=httpx.Response(200, json={"status": "ok", "op_session_id": 77, "session_status": "shown"}))
+    # B06-008.5: SDK шлёт render-ack после показа destination-кнопки.
+    respx.post(f"{BASE}/tasks/12/destination-presented").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "task_id": 12, "recorded": True}))
     return respx.post(f"{BASE}/tasks/12/callback-click").mock(
         return_value=httpx.Response(200, json={
             "status": "ok", "task_id": 12, "task_status": "confirmed",

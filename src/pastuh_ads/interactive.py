@@ -134,6 +134,13 @@ CB_OPEN = "paop:open:"
 CB_REOPEN = "paop:reopen:"
 CB_CHECK = "paop:check"
 
+# B06-008.5: явная подпись destination-кнопки второго этапа tokenless UX —
+# пользователь видит, что это другая кнопка с другим действием.
+DESTINATION_BUTTON_TEXT = "Перейти в бота ↗"
+# Ограниченный retry отправки render-ack на бэкенд (сеть/5xx; 4xx — терминально).
+_DESTINATION_PRESENTED_RETRIES = 2
+_DESTINATION_PRESENTED_BACKOFF = (0.4, 1.0)
+
 SendMessage = Callable[[int, str, list[list[dict[str, str]]]], Awaitable[int]]
 EditMarkup = Callable[[int, int, list[list[dict[str, str]]]], Awaitable[None]]
 EditText = Callable[[int, int, str, list[list[dict[str, str]]]], Awaitable[None]]
@@ -194,6 +201,9 @@ class _BlockState:
     slot_ref: tuple[int, int] | None = None  # (chat_id, message_id)
     shown_marked: bool = False
     render_failures: int = 0
+    # B06-008.5: ack «destination отрисована» уже ушёл на бэкенд
+    # (окно перехода расширяется до presented_at + delay).
+    destination_presented_sent: set[int] = field(default_factory=set)
     last_check_mono: float = 0.0  # piggyback /check throttle (monotonic)
     sync_active: bool = False  # участвует в фоновой синхронизации
     completion_notified: bool = False  # on_completed уже вызван (exactly-once)
@@ -421,7 +431,11 @@ class InteractiveOpBlock:
 
         if state.message_id is None:
             text, keyboard = self._build(state)
-            rendered_destination_ids = self._renderable_tokenless_destination_ids(state) if state.completed else set()
+            # B06-008.5: метка presentation ставится при ПЕРВОМ успешном
+            # render, где destination-строка реально на экране — не только
+            # на completion-render. Окно перехода и ack бэкенду привязаны
+            # к этому моменту, а не к access_grant.
+            rendered_destination_ids = self._visible_destination_ids(state)
             try:
                 state.message_id = await self._send(state.chat_id, text, keyboard)
             except Exception as exc:  # noqa: BLE001 — Telegram callables
@@ -564,9 +578,14 @@ class InteractiveOpBlock:
                     if url is not None:
                         async with state.lock:
                             state.destination_ids.add(task.task_id)
-                    if answer is not None:
-                        await _answer(answer, "Нажмите кнопку ещё раз, чтобы открыть бота.")
+                    # B06-008.5: сначала подтверждённый render destination-
+                    # кнопки, потом toast — как и в tokenless-пути.
                     await self._render(state)
+                    if answer is not None:
+                        if task.task_id in state.destination_rendered_at:
+                            await _answer(answer, "Нажмите «Перейти в бота», чтобы открыть бота.")
+                        else:
+                            await _answer(answer, "Кнопка «Перейти в бота» появится в сообщении.")
                     return
             else:
                 await _answer(answer, "Для этого задания переход не требует подтверждения.")
@@ -622,20 +641,28 @@ class InteractiveOpBlock:
                 state.destination_ids.add(task.task_id)
             self._schedule_tokenless_cleanup(state)
 
+        # B06-008.5: строгий порядок — сначала Telegram-подтверждённый
+        # render с URL-кнопкой «Перейти в бота ↗», только потом toast
+        # с инструкцией. Нельзя просить нажать кнопку, которой ещё нет
+        # на экране. Успешный render внутри фиксирует presented-метку
+        # и шлёт ack бэкенду (окно перехода = presented_at + delay).
+        await self._render(state)
+        presented = task.task_id in state.destination_rendered_at
+
         # Experimental: прямой url-answer выключен по умолчанию — third-party
         # официально не поддерживается. Включён — одна попытка, отказ
         # не меняет итоговую клавиатуру (destination-строка уже на месте).
-        async def _answer_side() -> None:
-            if answer is None:
-                return
+        if answer is not None:
+            answered = False
             if self._try_direct_url_answer and url is not None:
-                if await self._try_answer_url(answer, url, state, task):
-                    return
-            await _answer(answer, "Переход засчитан — нажмите кнопку ещё раз, чтобы открыть бота.")
-
-        answer_task = asyncio.ensure_future(_answer_side())
-        render_task = asyncio.ensure_future(self._render(state))
-        await asyncio.gather(answer_task, render_task, return_exceptions=True)
+                answered = await self._try_answer_url(answer, url, state, task)
+            if not answered:
+                if presented:
+                    await _answer(answer, "Нажмите «Перейти в бота», чтобы открыть бота.")
+                else:
+                    # Render не подтверждён — не утверждаем, что кнопка уже
+                    # на экране; retry-render доотрисует её.
+                    await _answer(answer, "Переход засчитан — кнопка «Перейти в бота» появится в сообщении.")
 
         self._diag("open.settled", state, task_id=task.task_id,
                    destination_row=url is not None)
@@ -864,7 +891,7 @@ class InteractiveOpBlock:
                 # видит изменение того же элемента, а не новый ряд снизу.
                 url = state.destination_url(task)
                 if url is not None:
-                    rows.append([{"text": _clip(task.action_button_text or "Запустить бота"), "url": url}])
+                    rows.append([{"text": DESTINATION_BUTTON_TEXT, "url": url}])
                     destination_rendered.add(task.task_id)
                 continue
             if task.task_id not in state.incomplete_ids:
@@ -944,7 +971,7 @@ class InteractiveOpBlock:
             url = state.destination_url(task)
             if url is None:
                 continue
-            rows.append([{"text": _clip(task.action_button_text or "Запустить бота"), "url": url}])
+            rows.append([{"text": DESTINATION_BUTTON_TEXT, "url": url}])
         return rows
 
     # ------------------------------------------------------------------
@@ -968,8 +995,7 @@ class InteractiveOpBlock:
             rev = state.rev
             text, keyboard = self._build(state)
             message_id = state.message_id
-            completed_snapshot = state.completed
-            rendered_destination_ids = self._renderable_tokenless_destination_ids(state) if completed_snapshot else set()
+            rendered_destination_ids = self._visible_destination_ids(state)
 
         if message_id is None:
             return
@@ -1020,8 +1046,7 @@ class InteractiveOpBlock:
             state.rev += 1
             rev = state.rev
             text, keyboard = self._build(state)
-            completed_snapshot = state.completed
-            rendered_destination_ids = self._renderable_tokenless_destination_ids(state) if completed_snapshot else set()
+            rendered_destination_ids = self._visible_destination_ids(state)
         async with state.render_lock:
             if state.retired or rev != state.rev:
                 return
@@ -1558,26 +1583,83 @@ class InteractiveOpBlock:
             if state.destination_url(state.tasks[task_id]) is not None
         }
 
+    def _visible_destination_ids(self, state: _BlockState) -> set[int]:
+        """Все destination-строки с валидным url (любой action_type) —
+        для фиксации факта показа и presented-меток."""
+        return {
+            task_id for task_id in state.destination_ids
+            if state.tasks.get(task_id) is not None
+            and state.destination_url(state.tasks[task_id]) is not None
+        }
+
     async def _mark_tokenless_render_success(
         self,
         state: _BlockState,
         rendered_ids: set[int],
     ) -> None:
-        """Зафиксировать первый успешный completion-render видимых tokenless rows."""
+        """Зафиксировать первый успешный render видимых tokenless rows.
+
+        B06-008.5: метка ставится на ПЕРВОМ Telegram-подтверждённом
+        render, где destination-строка видна (обычно это render после
+        settlement, ДО completion) — окно перехода отсчитывается от
+        реального показа кнопки, а не от clicked_at. Только что помеченные
+        строки отправляют на бэкенд destination-presented ack (расширение
+        access-окна до presented_at + delay).
+        """
         if not rendered_ids:
             return
         now = time.time()
-        marked = False
+        newly_marked: list[int] = []
         async with state.lock:
-            if self._states.get(state.telegram_user_id) is not state or not state.completed or state.retired:
+            if self._states.get(state.telegram_user_id) is not state or state.retired:
                 return
-            visible_now = self._renderable_tokenless_destination_ids(state)
+            visible_now = self._visible_destination_ids(state)
             for task_id in rendered_ids & visible_now:
                 if task_id not in state.destination_rendered_at:
                     state.destination_rendered_at[task_id] = now
-                    marked = True
-        if marked:
-            self._schedule_tokenless_cleanup(state)
+                    newly_marked.append(task_id)
+        if not newly_marked:
+            return
+        tokenless = self._tokenless_destination_ids(state)
+        for task_id in newly_marked:
+            self._diag("destination.presented", state, task_id=task_id)
+            # Backend-ack только для tokenless (endpoint валидирует
+            # action_type=bot_tracked_click); bot_click destination не
+            # оплачивается окном перехода.
+            if task_id in tokenless and task_id not in state.destination_presented_sent:
+                state.destination_presented_sent.add(task_id)
+                self._spawn(state, self._report_destination_presented(state, task_id))
+        self._schedule_tokenless_cleanup(state)
+
+    async def _report_destination_presented(self, state: _BlockState, task_id: int) -> None:
+        """Ack «destination-кнопка показана» на бэкенд (B06-008.5).
+
+        Bounded retry на сетевые/5xx ошибки; 4xx — терминально (старый
+        бэкенд без endpoint: окно остаётся clicked_at + delay). Сам ack
+        не является доказательством открытия destination или /start —
+        только факт успешного Telegram render сообщения.
+        """
+        attempts = 1 + _DESTINATION_PRESENTED_RETRIES
+        for attempt in range(attempts):
+            if self._states.get(state.telegram_user_id) is not state or state.retired:
+                return
+            try:
+                await self._client.report_destination_presented(
+                    task_id, state.telegram_user_id
+                )
+                self._diag("destination.ack_sent", state, task_id=task_id,
+                           attempt=attempt + 1)
+                return
+            except Exception as exc:  # noqa: BLE001 — ошибка ack не ломает OP
+                self._report("destination.ack", exc)
+                status = getattr(exc, "status_code", 0)
+                if 400 <= status < 500 or attempt + 1 >= attempts:
+                    return
+                await asyncio.sleep(
+                    _DESTINATION_PRESENTED_BACKOFF[
+                        min(attempt, len(_DESTINATION_PRESENTED_BACKOFF) - 1)
+                    ]
+                )
 
     def _due_tokenless_destination_ids(self, state: _BlockState, now: float | None = None) -> set[int]:
         delay = self._tokenless_cleanup_delay
