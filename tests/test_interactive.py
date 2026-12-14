@@ -444,15 +444,17 @@ async def test_check_refreshes_keyboard_and_completes(client: PastuhAdsClient, t
     await block.handle_callback(UID, CHAT, "paop:check")
     await client.aclose()
 
-    # Completion: текст «Доступ открыт», только reopen-CTA — главное
-    # сообщение сохранено, кнопки заданий не вернулись.
+    # Completion: текст «Доступ открыт», рекламные кнопки сняты полностью
+    # (B06-008 §5.B) — окно перехода к destination отработало в access-окне
+    # backend'а до открытия доступа.
     assert tg.text_edits, "completion должен сменить текст через edit_text"
     chat_id, mid, text, kb = tg.text_edits[-1]
     assert "Доступ открыт" in text
     buttons = tg.flat_buttons(kb)
     assert not any("paop:open:" in (b.get("callback_data") or "") for b in buttons)
     assert not any(b.get("callback_data") == "paop:check" for b in buttons)
-    assert any(b.get("callback_data") == "paop:reopen:12" for b in buttons)
+    assert not any("paop:reopen:" in (b.get("callback_data") or "") for b in buttons)
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
 
 
 @respx.mock
@@ -623,9 +625,11 @@ async def test_restart_restore_and_resume(client: PastuhAdsClient, tg: FakeTeleg
     block2.restore_state(snapshot)
     await block2.resume()
 
-    # Клавиатура восстановлена: reopen-CTA оплаченного задания на месте.
+    # Завершённая клавиатура восстановлена без рекламных кнопок (B06-008 §5.B).
     buttons = tg.flat_buttons()
-    assert any(b.get("callback_data") == "paop:reopen:12" for b in buttons)
+    assert not any("paop:open:" in (b.get("callback_data") or "") for b in buttons)
+    assert not any("paop:reopen:" in (b.get("callback_data") or "") for b in buttons)
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
     await client.aclose()
 
 

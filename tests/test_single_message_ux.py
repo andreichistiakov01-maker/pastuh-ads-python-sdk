@@ -559,9 +559,9 @@ async def test_sync_does_not_remove_destination_row_prematurely(client, tg):
 
 
 @respx.mock
-async def test_restart_preserves_destination_rows(client, tg):
-    """K. Restart recovery: destination-строка переживает restart —
-    пользователь не теряет оплаченный переход при перезапуске бота."""
+async def test_restart_completed_block_has_no_ad_rows(client, tg):
+    """K. Restart recovery: до completion destination-строка видна; после
+    resume в completed state рекламные кнопки не восстанавливаются (B06-008 §5.B)."""
     _mock_op_and_click()
     block = make_block(client, tg)
     await block.open(UID, CHAT)
@@ -589,7 +589,9 @@ async def test_restart_preserves_destination_rows(client, tg):
     block2.restore_state(snapshot)
     await block2.resume()
     await asyncio.sleep(0.05)
-    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons()), "destination-строка должна пережить restart"
+    buttons = tg.flat_buttons()
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons), "завершённый блок не воскрешает рекламные кнопки"
+    assert not any("paop:" in (b.get("callback_data") or "") for b in buttons)
     await block2.aclose()
     await client.aclose()
 
@@ -651,18 +653,20 @@ async def test_background_check_completion_during_render_forces_fresh_final_rend
     assert check.called
     assert tg.text_edits, "completion, пришедший во время in-flight render, не дошёл до Telegram"
     assert tg.text_edits[-1][2] == interactive_mod._COMPLETED_TEXT
-    # Согласованный UX: tokenless destination row сохраняется, канал исчезает.
+    # B06-008 §5.B: завершённая клавиатура без рекламных кнопок — канал
+    # и tokenless destination сняты вместе с completion-текстом.
     buttons = tg.flat_buttons(tg.text_edits[-1][3])
-    assert [b.get("url") for b in buttons] == ["https://t.me/paid_bot?start=pa_12"]
+    assert not any(b.get("url") for b in buttons)
+    assert not any("paop:" in (b.get("callback_data") or "") for b in buttons)
     await block.aclose()
     await client.aclose()
 
 
 @respx.mock
-async def test_repeat_callback_after_completion_does_not_cleanup_before_delay(client, tg):
-    """P0: duplicate/stale paop-callback после completion — не основание
-    для немедленной очистки. Прямая t.me-кнопка обязана пережить минимальное
-    окно перехода; второй тап по ней сервером не наблюдается."""
+async def test_repeat_callback_after_completion_stays_clean(client, tg):
+    """B06-008 §5.B: завершённый блок не содержит рекламных кнопок;
+    duplicate/stale paop-callback после completion их не воскрешает и не
+    создаёт повторного settlement."""
     click = _mock_op_and_click()
     respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(
         200, json=_status_payload([
@@ -678,24 +682,23 @@ async def test_repeat_callback_after_completion_does_not_cleanup_before_delay(cl
     await block._sync_status(state, trigger_check=True)
     await block._render(state)
     assert state.completed is True
-    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
 
-    # Пользователь/ Telegram может повторить старый callback до применения edit.
-    # Это не должно мгновенно стереть только что созданную URL-кнопку.
+    # Пользователь/Telegram может повторить старый callback до применения edit —
+    # завершённая клавиатура остаётся чистой, повторной оплаты нет.
     await block.handle_callback(UID, CHAT, "paop:open:12", answer=UrlAnswer())
     await asyncio.sleep(0.03)
 
     assert click.call_count == 1
-    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
     await block.aclose()
     await client.aclose()
 
 
 @respx.mock
-async def test_cleanup_window_starts_after_successful_completion_render(client, tg):
-    """P0: пятисекундное окно отсчитывается от УСПЕШНОГО render, на котором
-    destination реально показан в completion state, а не от момента обнаружения
-    access_allowed. Медленный Telegram edit не должен съедать всё окно."""
+async def test_completion_render_has_no_ad_rows_regardless_of_timing(client, tg):
+    """B06-008 §5.B: completion render снимает рекламные кнопки сразу —
+    медленный Telegram edit не оставляет destination-строку ни на какое окно."""
     _mock_op_and_click()
     respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(
         200, json=_status_payload([
@@ -735,18 +738,20 @@ async def test_cleanup_window_starts_after_successful_completion_render(client, 
     await asyncio.wait_for(render, 1.0)
     await asyncio.sleep(0.01)
 
-    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons()), (
-        "cleanup не должен начинаться до успешного completion render"
+    buttons = tg.flat_buttons()
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons), (
+        "завершённый блок не содержит destination-строку"
     )
     await block.aclose()
     await client.aclose()
 
 
 @respx.mock
-async def test_delayed_tokenless_cleanup_is_visual_and_idempotent(client, tg):
-    """1.3.7: после completion tokenless t.me row сохраняется на короткое
-    окно перехода, затем автоматически исчезает. Это только визуальная
-    очистка: новых API/settlement/session запросов нет."""
+async def test_completed_keyboard_immediately_clean_cleanup_noop(client, tg):
+    """B06-008 §5.B: при completion tokenless t.me row снимается сразу вместе
+    с остальными рекламными кнопками — отдельное окно не нужно.
+    cleanup_completed остаётся для обратной совместимости как no-op:
+    новых API/settlement/session запросов нет."""
     click = _mock_op_and_click()
     respx.post(f"{BASE}/op-sessions/77/check").mock(return_value=httpx.Response(
         200, json=_status_payload([
@@ -761,7 +766,8 @@ async def test_delayed_tokenless_cleanup_is_visual_and_idempotent(client, tg):
     await block._sync_status(state, trigger_check=True)
     await block._render(state)
     assert state.completed is True
-    assert any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in tg.flat_buttons())
+    buttons = tg.flat_buttons()
+    assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
 
     await asyncio.sleep(0.12)
     buttons = tg.flat_buttons()
@@ -776,9 +782,9 @@ async def test_delayed_tokenless_cleanup_is_visual_and_idempotent(client, tg):
 
 
 @respx.mock
-async def test_multiple_tokenless_rows_cleanup_independently_by_rendered_window(client, tg):
-    """Несколько tokenless rows очищаются независимо: истекшее окно одной
-    destination не удаляет другую, чьё успешно показанное окно ещё идёт."""
+async def test_completed_block_drops_all_tokenless_rows(client, tg):
+    """B06-008 §5.B: при completion все tokenless destination-строки снимаются
+    разом, независимо от того, когда их окно было бы показано."""
     respx.post(f"{BASE}/op-list").mock(return_value=httpx.Response(200, json=_op_list_payload([
         _task(12, "bot_tracked_click", slot=1, url="https://x.test/r/tok12",
               target_url="https://t.me/paid_bot?start=pa_12",
@@ -797,19 +803,12 @@ async def test_multiple_tokenless_rows_cleanup_independently_by_rendered_window(
     state.access_allowed = True
     state.destination_ids.update({12, 13})
     await block._render(state)
-    assert state.destination_rendered_at.keys() == {12, 13}
 
-    now = time.time()
-    state.destination_rendered_at[12] = now - 11.0
-    state.destination_rendered_at[13] = now
-    assert await block.cleanup_completed(UID) is True
     buttons = tg.flat_buttons()
     assert not any(b.get("url") == "https://t.me/paid_bot?start=pa_12" for b in buttons)
-    assert any(b.get("url") == "https://t.me/second_bot?start=pa_13" for b in buttons)
+    assert not any(b.get("url") == "https://t.me/second_bot?start=pa_13" for b in buttons)
 
-    state.destination_rendered_at[13] = time.time() - 11.0
-    assert await block.cleanup_completed(UID) is True
-    assert not any(b.get("url") == "https://t.me/second_bot?start=pa_13" for b in tg.flat_buttons())
+    assert await block.cleanup_completed(UID) is False
     await block.aclose()
     await client.aclose()
 

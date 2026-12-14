@@ -841,13 +841,10 @@ class InteractiveOpBlock:
         ordered = sorted(state.tasks.values(), key=lambda t: (t.slot, t.task_id))
 
         if state.completed:
-            # Completion: текст «Доступ открыт». В single-message UX
-            # destination-строки СОХРАНЯЮТСЯ на минимальное окно перехода
-            # и удаляются отдельной отложенной cleanup-задачей. Legacy — reopen.
-            if self._single_message_ux:
-                rows.extend(self._destination_rows(state, ordered))
-            else:
-                rows.extend(self._reopen_rows(state, ordered))
+            # Completion: текст «Доступ открыт». B06-008: при завершении OP
+            # оставшиеся рекламные кнопки снимаются полностью — окно перехода
+            # к оплаченному destination отрабатывает в access-окне backend'а
+            # (access_grant_at), а не на уже завершённой клавиатуре.
             return _COMPLETED_TEXT, rows
 
         destination_rendered: set[int] = set()
