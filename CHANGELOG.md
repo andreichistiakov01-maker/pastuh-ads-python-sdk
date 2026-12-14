@@ -1,5 +1,33 @@
 # Changelog — Pastuh Ads Partner SDK
 
+## 1.3.11 — B06-008: access window + clean completed keyboard (RC)
+
+**B06-008 follow-up.** Backend f4478fc вводит реальное окно доступа после
+paid-click: ``session_status=completed`` + ``access_allowed=false`` +
+``access_grant_at=<дедлайн>`` внутри ~5-секундного окна. SDK-поведение
+приведено к новому контракту.
+
+- **Завершённая клавиатура очищается полностью**: при ``access_allowed=true``
+  блок показывает «Доступ открыт!» с пустой клавиатурой — оставшиеся
+  рекламные кнопки больше не сохраняются (строка «перехода» переживает
+  само окно, не completion). ``cleanup_completed`` и
+  ``tokenless_cleanup_delay_seconds`` сохранены для обратной
+  совместимости как идемпотентный no-op.
+- **``access_grant_at`` в моделях**: ``SessionStatusResponse`` и
+  ``SessionSyncItem`` экспонируют серверный дедлайн доступа.
+- **Автоматическое завершение без клика**: внутри окна планируется
+  точный пересинк на ``access_grant_at + 0.5с`` (по ``server_time``
+  ответа sync, иначе по локальным часам) — bounded, non-blocking,
+  через существующий supervised sync loop; повторных callback и
+  неконтролируемого polling нет. Существующий плоский интервал
+  (~2с) остаётся запасным путём.
+- **Обратная совместимость**: контракт доступа не изменён —
+  ``completed`` по-прежнему только при ``access_allowed=true``;
+  на старых backend без ``access_grant_at`` поведение эквивалентно
+  1.3.10 минус destination-строки на завершённом блоке.
+
+Regression: access-contract suite 20/20, full suite green.
+
 ## 1.3.10 — tokenless completion-window race fix
 
 **P0 client fix.** Tokenless ``bot_tracked_click`` сохраняет двухтаповый

@@ -183,6 +183,10 @@ class SessionStatusResponse:
     expires_at: str | None
     tasks: list[OpTask]
     incomplete_tasks: list[OpTask]
+    # B06-008: дедлайн доступа после paid-click (ISO8601 или None).
+    # access_allowed уже учитывает окно; поле — диагностика и точное
+    # планирование пересинхронизации внутри окна.
+    access_grant_at: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -196,6 +200,8 @@ class SessionSyncItem:
     expires_at: str | None
     completed_task_ids: list[int]
     incomplete_task_ids: list[int]
+    # B06-008: дедлайн доступа после paid-click (ISO8601 или None).
+    access_grant_at: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 

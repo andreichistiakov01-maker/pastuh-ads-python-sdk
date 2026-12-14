@@ -338,6 +338,7 @@ class PastuhAdsClient:
                     expires_at=item.get("expires_at"),
                     completed_task_ids=[int(i) for i in item.get("completed_task_ids") or []],
                     incomplete_task_ids=[int(i) for i in item.get("incomplete_task_ids") or []],
+                    access_grant_at=item.get("access_grant_at") or None,
                     raw=item,
                 )
                 for item in data.get("sessions") or []
@@ -653,6 +654,7 @@ class PastuhAdsClient:
             expires_at=data.get("expires_at"),
             tasks=[self._task(t) for t in data.get("tasks") or []],
             incomplete_tasks=[self._task(t) for t in data.get("incomplete_tasks") or []],
+            access_grant_at=data.get("access_grant_at") or None,
             raw=data,
         )
 

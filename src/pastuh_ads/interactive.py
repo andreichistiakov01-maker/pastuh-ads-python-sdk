@@ -124,6 +124,9 @@ _SYNC_FIRST_DELAY = 1.0  # первый sync после действия пол�
 _SYNC_MIN_INTERVAL_FLOOR = 1.0  # нижняя граница интервала батч-запросов блока
 _SYNC_FALLBACK_MIN_INTERVAL = 5.0  # GET /status на старом сервере — реже
 _SYNC_FALLBACK_PER_TICK = 3
+# B06-008: запас после серверного дедлайна access_grant_at — пересинк
+# планируется чуть ПОЗЖЕ дедлайна, чтобы не прийти на последних ms окна.
+_GRANT_RECHECK_EPSILON = 0.5
 _STATE_RETENTION_SECONDS = 3600.0  # истёкшие блоки держим час (reopen/ответы), затем удаляем
 _RETRY_AFTER_RE = re.compile(r"retry after (\d+)", re.IGNORECASE)
 
@@ -198,6 +201,8 @@ class _BlockState:
     cleanup_task: asyncio.Task | None = None
     last_activity_mono: float = 0.0  # последнее действие пользователя
     next_sync_mono: float = 0.0
+    # B06-008: серверный дедлайн доступа после paid-click (access_grant_at).
+    access_grant_at: datetime | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Сериализация самих Telegram-render вызовов: rev-guard отбрасывает
     # ещё не начавшийся stale render, но не может отменить уже вылетевший
@@ -772,8 +777,12 @@ class InteractiveOpBlock:
         )
         state.expires_at = _parse_dt(status.expires_at) or state.expires_at
         state.access_allowed = status.access_allowed
+        grant_at = _parse_dt(status.access_grant_at)
+        if grant_at is not None:
+            state.access_grant_at = grant_at
         self._merge_tasks(state, status.tasks, status.access_allowed,
                           incomplete_ids={t.task_id for t in status.incomplete_tasks})
+        self._schedule_grant_recheck(state, grant_at)
         return before != (
             frozenset(state.incomplete_ids),
             frozenset(state.server_done_ids),
@@ -1190,6 +1199,7 @@ class InteractiveOpBlock:
                     "completion_notified": s.completion_notified,
                     "completed_at": s.completed_at.isoformat() if s.completed_at else None,
                     "access_allowed": s.access_allowed,
+                    "access_grant_at": s.access_grant_at.isoformat() if s.access_grant_at else None,
                     "shown_marked": s.shown_marked,
                     "tasks": [_task_to_dict(t) for t in s.tasks.values()],
                     "incomplete_ids": sorted(s.incomplete_ids),
@@ -1231,6 +1241,7 @@ class InteractiveOpBlock:
                     completion_notified=bool(block.get("completion_notified", False)),
                     completed_at=_parse_dt(block.get("completed_at")),
                     access_allowed=bool(block.get("access_allowed")),
+                    access_grant_at=_parse_dt(block.get("access_grant_at")),
                     shown_marked=bool(block.get("shown_marked", True)),
                 )
                 for raw in block.get("tasks") or []:
@@ -1399,6 +1410,8 @@ class InteractiveOpBlock:
                         if item is not None and self._apply_snapshot(
                             state, item.incomplete_task_ids, item.access_allowed,
                             item.expires_at, item.session_status,
+                            access_grant_at=item.access_grant_at,
+                            server_time=response.server_time,
                         ):
                             self._spawn(state, self._render(state))
             else:
@@ -1431,12 +1444,46 @@ class InteractiveOpBlock:
             if self._apply_snapshot(
                 state, [t.task_id for t in status.incomplete_tasks],
                 status.access_allowed, status.expires_at, status.session_status,
+                access_grant_at=status.access_grant_at,
             ):
                 self._spawn(state, self._render(state))
 
     @staticmethod
     def _jittered(interval: float) -> float:
         return interval * random.uniform(1.0 - _SYNC_JITTER, 1.0 + _SYNC_JITTER)
+
+    def _schedule_grant_recheck(
+        self,
+        state: _BlockState,
+        grant_at: datetime | None,
+        server_time: str | None = None,
+    ) -> None:
+        """B06-008: точный пересинк на дедлайн доступа (access_grant_at).
+
+        Внутри paid-click окна сессия «completed, но access_allowed=false»:
+        без действия пользователя обычный интервальный цикл сам подберёт
+        доступ на следующем тике, а этот планировщик дополнительно ставит
+        будильник ровно на дедлайн + epsilon — автоматическое завершение
+        без ожидания лишнего интервала и без ручного клика. Ограничено
+        снизу нулём и не отодвигает уже запланированный более ранний sync
+        (min с next_sync_mono). Неблокирующе: только перестановка
+        monotonic-отметки в общем supervised loop. База времени —
+        server_time ответа sync, иначе локальные часы (джиттер обоих
+        путей покрывает скольжение часов ±секунды).
+        """
+        if grant_at is None or state.completed or self._expired(state) or not state.sync_active:
+            return
+        base = _parse_dt(server_time) or datetime.now(timezone.utc)
+        delay = (grant_at - base).total_seconds()
+        if delay <= 0:
+            return  # дедлайн уже прошёл — обычный интервал доберёт доступ
+        due = time.monotonic() + delay + _GRANT_RECHECK_EPSILON
+        state.next_sync_mono = min(state.next_sync_mono, due) if state.next_sync_mono else due
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return  # синхронный контекст — цикл поднимет resume/_touch
+        self._ensure_sync_loop()
 
     def _sync_backoff(self, exc: BaseException, *, base: float, cap: float) -> None:
         self._report("sync", exc)
@@ -1455,11 +1502,17 @@ class InteractiveOpBlock:
         access_allowed: bool,
         expires_at: str | None,
         session_status: str,
+        *,
+        access_grant_at: str | None = None,
+        server_time: str | None = None,
     ) -> bool:
         """Монотонный merge снимка: задания только убывают — выполненное
         никогда не возвращается на клавиатуру. True — нужно перерисовать."""
         before = (frozenset(state.incomplete_ids), state.completed)
         state.expires_at = _parse_dt(expires_at) or state.expires_at
+        grant_at = _parse_dt(access_grant_at)
+        if grant_at is not None:
+            state.access_grant_at = grant_at
         server_incomplete = {int(i) for i in incomplete_task_ids}
         # Терминальная фиксация серверных завершений: известные задания
         # вне incomplete-списка выполнены навсегда.
@@ -1476,6 +1529,8 @@ class InteractiveOpBlock:
         if state.completed or session_status in ("expired", "failed"):
             state.sync_active = False
         self._notify_completed(state)
+        if not state.completed:
+            self._schedule_grant_recheck(state, grant_at, server_time)
         return before != (frozenset(state.incomplete_ids), state.completed)
 
     def _notify_completed(self, state: _BlockState) -> None:

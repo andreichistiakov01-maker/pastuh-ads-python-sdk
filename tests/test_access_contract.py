@@ -170,3 +170,92 @@ async def test_repeated_start_and_callback_fire_on_completed_once():
 
     assert events == [(UID, 77)]
     await block.aclose(); await client.aclose()
+
+
+# ------------------------------------------------------------------
+# B06-008.1: access_grant_at — дедлайн-aware пересинк
+# ------------------------------------------------------------------
+
+
+def test_snapshot_inside_window_stores_grant_deadline_and_schedules_recheck():
+    """Снимок внутри paid-click окна: access_allowed=false, completed=false,
+    дедлайн сохраняется, next_sync ставится на дедлайн+epsilon (server_time)."""
+    client = make_client(); tg = FakeTelegram(); block = make_block(client, tg)
+    state = fresh_state()
+    state.sync_active = True
+    import time as _t0
+    state.next_sync_mono = _t0.monotonic() + 60
+    server_now = datetime.now(timezone.utc)
+    grant = (server_now + timedelta(seconds=4)).isoformat()
+    changed = block._apply_snapshot(
+        state, [11], False,
+        (server_now + timedelta(hours=1)).isoformat(), "completed",
+        access_grant_at=grant, server_time=server_now.isoformat(),
+    )
+    assert not state.completed and not state.access_allowed
+    assert state.access_grant_at is not None
+    import time as _t
+    due_in = state.next_sync_mono - _t.monotonic()
+    assert 3.5 < due_in < 6.0, f"recheck должeн попасть на дедлайн+ε, получено {due_in}"
+
+
+def test_snapshot_past_deadline_does_not_delay_recheck():
+    """Прошедший дедлайн не переносит sync — обычный интервал доберёт."""
+    client = make_client(); tg = FakeTelegram(); block = make_block(client, tg)
+    state = fresh_state()
+    state.sync_active = True
+    import time as _t
+    state.next_sync_mono = _t.monotonic() + 1.0
+    server_now = datetime.now(timezone.utc)
+    block._apply_snapshot(
+        state, [11], False,
+        (server_now + timedelta(hours=1)).isoformat(), "passed",
+        access_grant_at=(server_now - timedelta(seconds=2)).isoformat(),
+        server_time=server_now.isoformat(),
+    )
+    assert state.next_sync_mono - _t.monotonic() < 2.0
+
+
+def test_merge_status_stores_access_grant_at():
+    """check/status path: access_grant_at попадает в state для диагностики."""
+    client = make_client(); tg = FakeTelegram(); block = make_block(client, tg)
+    state = fresh_state()
+    grant = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
+    from pastuh_ads.models import SessionStatusResponse
+    status = SessionStatusResponse(
+        op_session_id=77, session_status="completed", access_allowed=False,
+        requested_slots=1, filled_slots=1, expires_at=None,
+        tasks=[], incomplete_tasks=[], access_grant_at=grant,
+    )
+    block._merge_status(state, status)
+    assert state.access_grant_at is not None
+    assert not state.completed
+
+
+def test_completed_snapshot_does_not_schedule_recheck():
+    """completed не планирует лишних пересинков — sync loop останавливается."""
+    client = make_client(); tg = FakeTelegram(); block = make_block(client, tg)
+    state = fresh_state()
+    state.sync_active = True
+    server_now = datetime.now(timezone.utc)
+    block._apply_snapshot(
+        state, [], True,
+        (server_now + timedelta(hours=1)).isoformat(), "completed",
+        access_grant_at=(server_now + timedelta(seconds=4)).isoformat(),
+        server_time=server_now.isoformat(),
+    )
+    assert state.completed and not state.sync_active
+
+
+def test_dump_restore_preserves_access_grant_at():
+    """Рестарт внутри окна: дедлайн переживает dump/restore."""
+    client = make_client(); tg = FakeTelegram(); block = make_block(client, tg)
+    state = fresh_state()
+    state.access_grant_at = datetime.now(timezone.utc) + timedelta(seconds=3)
+    block._states[UID] = state
+    data = block.dump_state()
+
+    block2 = make_block(client, FakeTelegram())
+    block2.restore_state(data)
+    restored = block2._states[UID]
+    assert restored.access_grant_at == state.access_grant_at

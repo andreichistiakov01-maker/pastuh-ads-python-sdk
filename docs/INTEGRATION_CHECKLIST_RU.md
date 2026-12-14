@@ -1,5 +1,8 @@
 # Integration Checklist — Partner SDK 1.3.x
 
+> RC: 1.3.11 (B06-008 access window + clean completed keyboard) —
+> см. `UPGRADE_SDK_1.3.11_RU.md`. На PyPI актуальна 1.3.10.
+
 ## Установка
 
 - [ ] `pip install pastuh-ads==1.3.10` (PyPI).
